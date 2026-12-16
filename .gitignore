@@ -1,0 +1,16 @@
+# Build artifacts
+target/
+*.exe
+*.pdb
+
+# WireGuard configs and keys (never commit real secrets)
+*.conf
+*.key
+*.pem
+.env
+
+# Logs and temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
