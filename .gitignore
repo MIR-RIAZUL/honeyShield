@@ -1,13 +1,25 @@
-# Build artifacts
+# Rust / Tauri build artifacts
 target/
+src-tauri/gen/
 *.exe
+*.dll
 *.pdb
+*.msi
+*.msix
 
-# WireGuard configs and keys (never commit real secrets)
+# Frontend build artifacts & dependencies
+node_modules/
+dist/
+.vite/
+
+# WireGuard configs, private keys, and code-signing secrets (never commit!)
 *.conf
 *.key
 *.pem
+*.pfx
+*.p12
 .env
+.env.*
 
 # Logs and temporary files
 *.log

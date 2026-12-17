@@ -1,0 +1,46 @@
+use std::net::IpAddr;
+
+/// Redacts any IP address for safe logging/telemetry.
+pub fn redact_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(_) | IpAddr::V6(_) => "[redacted]".to_string(),
+    }
+}
+
+/// Redacts an endpoint host (whether IP or hostname) while keeping the port.
+pub fn redact_endpoint(_host: &str, port: u16) -> String {
+    format!("[redacted]:{port}")
+}
+
+/// Scrubs `PrivateKey`, `PresharedKey`, and `Endpoint` values from diagnostic log snippets.
+pub fn redact_config_text(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(kl.as_str(), "privatekey" | "presharedkey" | "endpoint") {
+                    return format!("{} = [redacted]", k.trim());
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_keys_and_endpoints_in_raw_text() {
+        let input = "[Interface]\nPrivateKey = SECRET==\nAddress = 10.0.0.2/32\n[Peer]\nPresharedKey = PSK==\nEndpoint = 203.0.113.5:51820";
+        let out = redact_config_text(input);
+        assert!(!out.contains("SECRET"));
+        assert!(!out.contains("PSK=="));
+        assert!(!out.contains("203.0.113.5"));
+        assert!(out.contains("PrivateKey = [redacted]"));
+        assert!(out.contains("Endpoint = [redacted]"));
+    }
+}

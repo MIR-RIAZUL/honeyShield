@@ -1,0 +1,78 @@
+:root {
+  --font-sans: 'IBM Plex Sans', 'Noto Sans Bengali', system-ui, -apple-system, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --transition-fast: 140ms ease;
+
+  /* Light Mode — Warm Archival Paper + Deep Ink + Burnished Honey Ochre */
+  --bg-canvas: #f6f3ec;
+  --bg-rail: #ece7dc;
+  --bg-surface: #fdfbf7;
+  --bg-surface-muted: #f1ece1;
+  --bg-code: #ebe5d8;
+
+  --border-hairline: #dfd8c8;
+  --border-strong: #c8bea8;
+
+  --ink-primary: #151b22;
+  --ink-secondary: #48525e;
+  --ink-muted: #656e79;
+
+  --accent: #a64b07;
+  --accent-hover: #8a3c04;
+  --accent-soft: #f9ebd6;
+  --accent-ink: #fdfbf7;
+
+  --status-safe: #1d6b4d;
+  --status-safe-soft: #e3f2eb;
+  --status-warn: #945808;
+  --status-warn-soft: #faefd9;
+  --status-danger: #ad2424;
+  --status-danger-soft: #fbe8e8;
+
+  --focus-ring: #a64b07;
+}
+
+[data-theme='dark'] {
+  /* Dark Mode — Calm Deep Ink + Warm Parchment Ink + Honey Amber */
+  --bg-canvas: #101419;
+  --bg-rail: #0c1014;
+  --bg-surface: #171d24;
+  --bg-surface-muted: #1d252e;
+  --bg-code: #0d1218;
+
+  --border-hairline: #27313d;
+  --border-strong: #394656;
+
+  --ink-primary: #ede9df;
+  --ink-secondary: #aeb7c2;
+  --ink-muted: #828d99;
+
+  --accent: #d98a2b;
+  --accent-hover: #e49b42;
+  --accent-soft: #2c2214;
+  --accent-ink: #101419;
+
+  --status-safe: #42ad82;
+  --status-safe-soft: #132a21;
+  --status-warn: #e09c3e;
+  --status-warn-soft: #2b2113;
+  --status-danger: #e26464;
+  --status-danger-soft: #2d1618;
+
+  --focus-ring: #e49b42;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-fast: 0ms;
+  }
+}
+
+[data-reduced-motion='true'] {
+  --transition-fast: 0ms;
+}
