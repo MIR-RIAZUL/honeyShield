@@ -12,7 +12,7 @@
 
 **Recommended Route:** **Route B — `WireGuardNT` directly (`wireguard.dll`) inside our own Rust `LocalSystem` Windows Service (`HoneyShieldService`).**
 
-- **Live Proof Completed:** On Windows 11 (`10.0.26300.0`), a throwaway Rust spike loading official `wireguard.dll` (`WireGuardNT` v1.1) created a custom-typed adapter (`HoneyShieldSpike` / `HoneyShield Tunnel`), completed a WireGuard handshake in `0.25s`, routed real HTTPS traffic (changing public IP from `103.73.226.190` to `149.40.62.15`), and cleanly restored adapters, default routes, DNS, and public IP after both **clean disconnect** and **forced kill (`Stop-Process -Force`)**.
+- **Live Proof Completed:** On Windows 11 (`10.0.26300.0`), a throwaway Rust spike loading official `wireguard.dll` (`WireGuardNT` v1.1) created a custom-typed adapter (`HoneyShieldSpike` / `HoneyShield Tunnel`), completed a WireGuard handshake in `0.25s`, routed real HTTPS traffic (changing public IP from `[redacted]` to `[redacted]`), and cleanly restored adapters, default routes, DNS, and public IP after both **clean disconnect** and **forced kill (`Stop-Process -Force`)**.
 - **Critical Store Risk Flagged:** Microsoft Store Policy **10.2.4** generally prohibits non-Microsoft drivers and NT services, allowing case-by-case exceptions only for WHCP-certified drivers with upfront Store description disclosure and Partner Center certification notes. Both `wireguard.dll` and `wintun.dll` embed Microsoft WHCP-signed `.sys` drivers, **but** Store certification remains a manual-review risk—especially if packaged as MSIX with `localSystemServices`. Submitting as a signed Win32 `.msi`/`.exe` under Policy **10.2.9** avoids the MSIX `localSystemServices` restricted-capability barrier while still requiring Policy **10.2.4** disclosure and review.
 
 ---
@@ -131,23 +131,23 @@ Include verbatim in HoneyShield's repository, installer/about UI, and Store pack
 
 ## 7. Live Spike Test Results (Redacted)
 
-Executed in an elevated Administrator PowerShell session via `run-spike-tests.ps1` using `E:\downloads\HoneyShieldTest2-US-FREE-33.conf` (contents and keys never logged or committed; peer endpoint redacted to `149.102.x.x:51820`).
+Executed in an elevated Administrator PowerShell session via `run-spike-tests.ps1` using a user-supplied test `.conf` outside the repository (`[redacted path]`; contents and keys never logged or committed; peer endpoint redacted to `[redacted]:51820`).
 
 ### 7.1 Tunnel Lifecycle, Clean Disconnect & Forced Kill Summary
 
 | Stage | Public IP (`api.ipify.org`) | `HoneyShieldSpike` Adapter | Default Route (`0.0.0.0/0`) | Outcome |
 |---|---|---|---|---|
-| **Baseline Before** | `103.73.226.190` | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Clean baseline |
-| **Test 1: Tunnel Up** | **`149.40.62.15`** | `Up` (`ifIndex 32`, `LUID 0x0035008001000000`) | `HoneyShieldSpike (ifIndex 32, metric 0)` + `Ethernet` | Handshake in `0.25s`, `TxBytes=3204`, `RxBytes=3036` |
-| **Test 1: Clean Disconnect** | **`103.73.226.190`** | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Adapter, routes, dynamic WFP removed cleanly |
-| **Test 2: Pre-Kill Tunnel Up** | **`149.40.62.15`** | `Up` (`ifIndex 32`, `LUID 0x0035008001000000`) | `HoneyShieldSpike (ifIndex 32, metric 0)` + `Ethernet` | Handshake in `0.25s`, `TxBytes=4468`, `RxBytes=5964` |
-| **Test 2: After `Stop-Process -Force` (PID 24044)** | **`103.73.226.190`** | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Kernel destroyed adapter & dynamic WFP session on process death |
-| **Final Post-Cleanup (`finally`)** | `103.73.226.191` (ISP dynamic) | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Internet & DNS (`192.168.0.1` on Ethernet) intact |
+| **Baseline Before** | `[redacted]` | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Clean baseline |
+| **Test 1: Tunnel Up** | **`[redacted]`** | `Up` (`ifIndex 32`, `LUID 0x0035008001000000`) | `HoneyShieldSpike (ifIndex 32, metric 0)` + `Ethernet` | Handshake in `0.25s`, `TxBytes=3204`, `RxBytes=3036` |
+| **Test 1: Clean Disconnect** | **`[redacted]`** | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Adapter, routes, dynamic WFP removed cleanly |
+| **Test 2: Pre-Kill Tunnel Up** | **`[redacted]`** | `Up` (`ifIndex 32`, `LUID 0x0035008001000000`) | `HoneyShieldSpike (ifIndex 32, metric 0)` + `Ethernet` | Handshake in `0.25s`, `TxBytes=4468`, `RxBytes=5964` |
+| **Test 2: After `Stop-Process -Force` (PID 24044)** | **`[redacted]`** | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Kernel destroyed adapter & dynamic WFP session on process death |
+| **Final Post-Cleanup (`finally`)** | `[redacted]` (ISP dynamic) | `<none>` | `Ethernet (ifIndex 2) -> 192.168.0.1` | Internet & DNS (`192.168.0.1` on Ethernet) intact |
 
 Redacted Test 1 / Test 2 WireGuardNT driver excerpt:
 ```text
 Parsed config (redacted): 1 interface addr(s), 1 DNS server(s), 1 peer(s)
-  Peer[0]: endpoint=149.102.x.x:51820, allowed_ips=2
+  Peer[0]: endpoint=[redacted]:51820, allowed_ips=2
 Adapter created! WireGuardNT driver v1.1
 Adapter LUID: 0x0035008001000000
 WFP dynamic kill-switch active for LUID 0x0035008001000000
@@ -157,16 +157,16 @@ HANDSHAKE SUCCEEDED in 0.25s! TxBytes=788, RxBytes=92
 Post-traffic counters: TxBytes=3204, RxBytes=3036
 [wg-nt:INFO] Installing driver 1.1
 [wg-nt:INFO] Interface up
-[wg-nt:INFO] Receiving handshake response from peer 1 (149.102.x.x:51820)
+[wg-nt:INFO] Receiving handshake response from peer 1 ([redacted]:51820)
 [wg-nt:INFO] Keypair 1 created for peer 1
 ```
 
 ### 7.2 Engineering Issues Caught During Spike (Must Address in Prompt 2)
-1. **Immediate post-handshake TLS race (`curl exit 35`):** In Test 1, running `curl.exe` ~250ms after bringing the interface up failed with `curl exit 35` while Windows NLA/route state settled, whereas ~7s later in `DURING_TEST1_TUNNEL_UP` and in Test 2 it returned `149.40.62.15`. **Prompt 2 fix:** Wait for unicast IP DAD (`IpDadStatePreferred`) + route propagation / tunnel probe before transitioning IPC state to `Connected`.
+1. **Immediate post-handshake TLS race (`curl exit 35`):** In Test 1, running `curl.exe` ~250ms after bringing the interface up failed with `curl exit 35` while Windows NLA/route state settled, whereas ~7s later in `DURING_TEST1_TUNNEL_UP` and in Test 2 it returned the VPN exit IP (`[redacted]`). **Prompt 2 fix:** Wait for unicast IP DAD (`IpDadStatePreferred`) + route propagation / tunnel probe before transitioning IPC state to `Connected`.
 2. **DNS flag constant (`0x0001` vs `0x0002`):** In `DURING_TEST1_TUNNEL_UP`, `Get-DnsClientServerAddress` did not list a DNS server on `HoneyShieldSpike` because the throwaway spike defined `DNS_SETTING_NAMESERVER = 0x1` instead of `0x2` (`netioapi.h` line 3176: `DNS_SETTING_IPV6 = 0x0001`, `DNS_SETTING_NAMESERVER = 0x0002`). **Prompt 2 fix:** Use the official `windows` crate constant (`DNS_SETTING_NAMESERVER = 0x0002`), verify `Get-DnsClientServerAddress` shows the tunnel DNS server, and block non-tunnel port 53 in WFP.
 
 ### 7.3 Kill-Switch Feasibility & Boot-Time Behavior
-- **Live Test 3 Result:** With no tunnel up, opening a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) permitting loopback and blocking all IPv4/IPv6 `ALE_AUTH_CONNECT` and `ALE_AUTH_RECV_ACCEPT` at weight 0 blocked `curl.exe` (`<curl exit 7>`). Closing the WFP session immediately restored `103.73.226.190` (`ExitCode: 0`).
+- **Live Test 3 Result:** With no tunnel up, opening a dynamic WFP session (`FWPM_SESSION_FLAG_DYNAMIC`) permitting loopback and blocking all IPv4/IPv6 `ALE_AUTH_CONNECT` and `ALE_AUTH_RECV_ACCEPT` at weight 0 blocked `curl.exe` (`<curl exit 7>`). Closing the WFP session immediately restored outbound connectivity (`[redacted]`, `ExitCode: 0`).
 - **Boot-Time Behavior Analysis:**
   - **Dynamic WFP (`FWPM_SESSION_FLAG_DYNAMIC`):** Automatically disappears if the service crashes or reboots. Protects only while `HoneyShieldService` is running (safe against permanent bricking on crash/uninstall, leaves a brief pre-service boot window).
   - **Persistent Boot-Time Kill-Switch (`FWPM_SESSION_FLAG_NONE`):** Filters persist in BFE across reboots and block traffic *before* `HoneyShieldService` starts (`Nsi`/`TcpIp` + BFE boot ordering). **Risk:** If the app crashes, is disabled, or is uninstalled improperly without removing persistent filters, the user's internet stays dead until filters are deleted. **Prompt 2 design:** Default to dynamic WFP during active/reconnecting sessions, and only enable persistent boot-time WFP as an explicit opt-in ("Strict / Boot-Time Kill Switch") backed by a startup reconciliation check and an uninstaller cleanup step.
