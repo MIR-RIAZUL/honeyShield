@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import { getDictionary, type Locale } from './i18n';
-import { probeService } from './lib/tauriBridge';
-import type { UiServiceProbe } from './types/ipc';
+import {
+  checkPublicIp,
+  connectProfile,
+  disconnectTunnel,
+  ensureServiceRunning,
+  listProfiles,
+  probeService,
+  smartConnect,
+} from './lib/tauriBridge';
+import type {
+  ProfileMetadata,
+  PublicIpResult,
+  SmartConnectScore,
+  ThroughputSample,
+  UiServiceProbe,
+} from './types/ipc';
 import { SCREEN_ORDER, Sidebar, type ScreenId } from './components/Sidebar';
 import { StatusPill } from './components/StatusPill';
 import { DashboardScreen } from './screens/DashboardScreen';
@@ -57,14 +71,54 @@ export function App() {
 
   const [probe, setProbe] = useState<UiServiceProbe | null>(null);
   const [probing, setProbing] = useState(false);
+  const [startingService, setStartingService] = useState(false);
+
+  const [profiles, setProfiles] = useState<ProfileMetadata[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [smartScores, setSmartScores] = useState<SmartConnectScore[]>([]);
+
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [samples, setSamples] = useState<ThroughputSample[]>([]);
+  const [nowUnix, setNowUnix] = useState(() => Math.floor(Date.now() / 1000));
+
+  const [ipBefore, setIpBefore] = useState<PublicIpResult | null>(null);
+  const [ipCurrent, setIpCurrent] = useState<PublicIpResult | null>(null);
+  const [checkingIp, setCheckingIp] = useState(false);
+  const [ipError, setIpError] = useState<string | null>(null);
 
   const t = getDictionary(locale);
+
+  const refreshProfiles = useCallback(async () => {
+    try {
+      const list = await listProfiles();
+      setProfiles(list);
+      setSelectedProfileId((prev) => {
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        return list[0]?.id ?? '';
+      });
+    } catch {
+      // Ignored in browser preview mode.
+    }
+  }, []);
 
   const refreshProbe = useCallback(async () => {
     setProbing(true);
     try {
       const res = await probeService();
       setProbe(res);
+      setNowUnix(Math.floor(Date.now() / 1000));
+      if (res.status?.state === 'connected') {
+        setSamples((prev) => {
+          const next = [
+            ...prev,
+            { rxBps: res.status?.rxBps ?? 0, txBps: res.status?.txBps ?? 0 },
+          ];
+          return next.slice(-60);
+        });
+      } else if (res.status?.state === 'disconnected') {
+        setSamples([]);
+      }
     } finally {
       setProbing(false);
     }
@@ -72,7 +126,18 @@ export function App() {
 
   useEffect(() => {
     void refreshProbe();
-  }, [refreshProbe]);
+    void refreshProfiles();
+  }, [refreshProbe, refreshProfiles]);
+
+  // Adaptive polling: 1s while tunnel active/connecting, 3s when idle
+  useEffect(() => {
+    const st = probe?.status?.state;
+    const ms = st === 'connected' || st === 'connecting' || st === 'reconnecting' ? 1000 : 3000;
+    const timer = window.setInterval(() => {
+      void refreshProbe();
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [probe?.status?.state, refreshProbe]);
 
   useEffect(() => {
     localStorage.setItem('hs_locale', locale);
@@ -115,7 +180,87 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const handleStartService = async () => {
+    setActionError(null);
+    setStartingService(true);
+    try {
+      await ensureServiceRunning();
+      await refreshProbe();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingService(false);
+    }
+  };
+
+  const handleConnect = async (id: string) => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      setSelectedProfileId(id);
+      await connectProfile(id);
+      await refreshProbe();
+      setScreen('dashboard');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSmartConnect = async () => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      const res = await smartConnect();
+      setSmartScores(res.ranked);
+      setProfiles(res.profiles);
+      setSelectedProfileId(res.chosen.id);
+      await refreshProbe();
+      setScreen('dashboard');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      await disconnectTunnel();
+      await refreshProbe();
+      await refreshProfiles();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCheckPublicIp = async () => {
+    setIpError(null);
+    setCheckingIp(true);
+    try {
+      const res = await checkPublicIp();
+      if (probe?.status?.state === 'connected') {
+        setIpCurrent(res);
+      } else {
+        setIpBefore(res);
+        setIpCurrent(res);
+      }
+    } catch (err) {
+      setIpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingIp(false);
+    }
+  };
+
   const resolvedTheme = resolveTheme(theme);
+  const st = probe?.status;
+  const isConnectedOrBusy =
+    st?.state === 'connected' || st?.state === 'connecting' || st?.state === 'reconnecting';
 
   return (
     <>
@@ -130,8 +275,20 @@ export function App() {
           <header className="topbar">
             <div aria-live="polite">
               <StatusPill
-                tone={probe?.serviceReachable ? 'safe' : 'neutral'}
-                label={probe?.serviceReachable ? t.header.serviceConnected : t.header.serviceOffline}
+                tone={
+                  st?.state === 'connected'
+                    ? 'safe'
+                    : probe?.serviceReachable
+                      ? 'neutral'
+                      : 'warn'
+                }
+                label={
+                  st?.state === 'connected'
+                    ? t.common.connected
+                    : probe?.serviceReachable
+                      ? t.header.serviceConnected
+                      : t.header.serviceOffline
+                }
               />
             </div>
 
@@ -159,7 +316,9 @@ export function App() {
                 <button
                   type="button"
                   className="segmented-btn"
-                  aria-pressed={theme === 'light' || (theme === 'auto' && resolvedTheme === 'light')}
+                  aria-pressed={
+                    theme === 'light' || (theme === 'auto' && resolvedTheme === 'light')
+                  }
                   onClick={() => setTheme('light')}
                 >
                   {t.settings.themeLight.split(' ')[0]}
@@ -167,7 +326,9 @@ export function App() {
                 <button
                   type="button"
                   className="segmented-btn"
-                  aria-pressed={theme === 'dark' || (theme === 'auto' && resolvedTheme === 'dark')}
+                  aria-pressed={
+                    theme === 'dark' || (theme === 'auto' && resolvedTheme === 'dark')
+                  }
                   onClick={() => setTheme('dark')}
                 >
                   {t.settings.themeDark.split(' ')[0]}
@@ -182,11 +343,48 @@ export function App() {
                 locale={locale}
                 probe={probe}
                 probing={probing}
+                profiles={profiles}
+                selectedProfileId={selectedProfileId}
+                onSelectProfileId={setSelectedProfileId}
                 onRefresh={() => void refreshProbe()}
+                onStartService={() => void handleStartService()}
+                startingService={startingService}
+                onConnect={(id) => void handleConnect(id)}
+                onSmartConnect={() => void handleSmartConnect()}
+                onDisconnect={() => void handleDisconnect()}
+                actionBusy={actionBusy}
+                actionError={actionError}
+                samples={samples}
+                nowUnix={nowUnix}
+                ipBefore={ipBefore}
+                ipCurrent={ipCurrent}
+                checkingIp={checkingIp}
+                ipError={ipError}
+                onCheckPublicIp={() => void handleCheckPublicIp()}
+                onGoToServers={() => setScreen('servers')}
               />
             )}
-            {screen === 'servers' && <ServersScreen locale={locale} />}
-            {screen === 'statistics' && <StatisticsScreen locale={locale} probe={probe} />}
+            {screen === 'servers' && (
+              <ServersScreen
+                locale={locale}
+                profiles={profiles}
+                selectedProfileId={selectedProfileId}
+                serviceReachable={probe?.serviceReachable ?? false}
+                isConnected={isConnectedOrBusy}
+                onProfilesChanged={refreshProfiles}
+                onConnectProfile={(id) => void handleConnect(id)}
+                onSmartConnect={() => void handleSmartConnect()}
+                smartScores={smartScores}
+              />
+            )}
+            {screen === 'statistics' && (
+              <StatisticsScreen
+                locale={locale}
+                probe={probe}
+                samples={samples}
+                nowUnix={nowUnix}
+              />
+            )}
             {screen === 'protection' && <ProtectionScreen locale={locale} />}
             {screen === 'settings' && (
               <SettingsScreen
@@ -204,6 +402,8 @@ export function App() {
                 probe={probe}
                 probing={probing}
                 onRefresh={() => void refreshProbe()}
+                onStartService={() => void handleStartService()}
+                startingService={startingService}
               />
             )}
             {screen === 'help' && <HelpScreen locale={locale} />}

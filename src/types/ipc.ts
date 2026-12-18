@@ -2,18 +2,65 @@ export type ConnectionState =
   | 'disconnected'
   | 'connecting'
   | 'connected'
-  | 'disconnecting'
+  | 'reconnecting'
   | 'error';
 
 export type KillSwitchMode = 'off' | 'dynamic' | 'strict_boot';
 
+export type EngineErrorCode =
+  | 'none'
+  | 'invalid_config'
+  | 'endpoint_dns_failed'
+  | 'adapter_create_failed'
+  | 'handshake_timeout'
+  | 'network_config_failed'
+  | 'wire_guard_dll_missing'
+  | 'access_denied'
+  | 'internal_error';
+
+export type ConfigErrorCode =
+  | 'empty_config'
+  | 'key_outside_section'
+  | 'invalid_key'
+  | 'all_zero_key'
+  | 'invalid_cidr'
+  | 'invalid_ip'
+  | 'invalid_endpoint'
+  | 'invalid_mtu'
+  | 'invalid_port'
+  | 'missing_private_key'
+  | 'missing_address'
+  | 'missing_peer'
+  | 'peer_missing_public_key'
+  | 'peer_missing_endpoint'
+  | 'peer_missing_allowed_ips';
+
+export interface ConfigValidationError {
+  code: ConfigErrorCode;
+  line: number | null;
+  message: string;
+}
+
 export interface ServiceStatusSnapshot {
   state: ConnectionState;
+  phaseNote: string;
+  errorCode: EngineErrorCode;
   killSwitch: KillSwitchMode;
-  activeProfile: string | null;
+  activeProfileId: string | null;
+  activeProfileName: string | null;
+  endpointRedacted: string | null;
+  tunnelIp: string | null;
+  adapterLuid: string | null;
+  connectedSinceUnix: number | null;
   txBytes: number;
   rxBytes: number;
+  txBps: number;
+  rxBps: number;
   lastHandshakeUnix: number | null;
+  reconnectAttempt: number;
+  tunnelPingMs: number | null;
+  tunnelJitterMs: number | null;
+  tunnelLossPct: number | null;
   engineWired: boolean;
   note: string;
 }
@@ -29,13 +76,21 @@ export interface DiagnosticsSnapshot {
   clientAuthenticated: boolean;
   wfpReachable: boolean;
   wireguardDllPresent: boolean;
+  wireguardDriverVersion: string | null;
   activeHoneyshieldFilters: number;
+}
+
+export interface ServiceLogEntry {
+  timestampUnix: number;
+  level: string;
+  message: string;
 }
 
 export interface UiServiceProbe {
   serviceReachable: boolean;
   status: ServiceStatusSnapshot | null;
   diagnostics: DiagnosticsSnapshot | null;
+  logs: ServiceLogEntry[];
   error: string | null;
   os: string;
   arch: string;
@@ -58,4 +113,59 @@ export interface ConfigSummary {
   mtu: number | null;
   listenPort: number | null;
   peers: PeerSummary[];
+}
+
+export interface ProfileMetadata {
+  id: string;
+  name: string;
+  favorite: boolean;
+  createdUnix: number;
+  lastConnectedUnix: number | null;
+  lastSuccessUnix: number | null;
+  lastPingMs: number | null;
+  lastJitterMs: number | null;
+  lastLossPct: number | null;
+  lastProbedUnix: number | null;
+  summary: ConfigSummary;
+}
+
+export interface ManualConfigInput {
+  privateKey: string;
+  addresses: string;
+  dns: string;
+  mtu: number | null;
+  publicKey: string;
+  presharedKey: string | null;
+  endpoint: string;
+  allowedIps: string;
+  persistentKeepalive: number | null;
+}
+
+export interface GeneratedKeypair {
+  privateKey: string;
+  publicKey: string;
+}
+
+export interface SmartConnectScore {
+  id: string;
+  name: string;
+  score: number;
+  reachable: boolean;
+  reasons: string[];
+}
+
+export interface SmartConnectOutcome {
+  chosen: SmartConnectScore;
+  ranked: SmartConnectScore[];
+  profiles: ProfileMetadata[];
+}
+
+export interface PublicIpResult {
+  ip: string;
+  checkedUnix: number;
+}
+
+export interface ThroughputSample {
+  rxBps: number;
+  txBps: number;
 }

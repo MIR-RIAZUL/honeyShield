@@ -2,13 +2,19 @@ use std::ffi::c_void;
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
+use honeyshield_shared::PIPE_NAME;
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
-    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP,
-    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_SID_INFO,
-    SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
+    SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_RUNNING,
+    SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 
 use crate::wfp_cleanup::cleanup_honeyshield_wfp;
@@ -41,7 +47,7 @@ pub fn install_service() -> Result<(), String> {
         let bin_w = to_wstr(&bin_path);
         let deps_w: Vec<u16> = "Nsi\0TcpIp\0BFE\0\0".encode_utf16().collect();
 
-        let svc = CreateServiceW(
+        let mut svc = CreateServiceW(
             scm,
             name_w.as_ptr(),
             display_w.as_ptr(),
@@ -58,8 +64,30 @@ pub fn install_service() -> Result<(), String> {
         );
         if svc.is_null() {
             let err = GetLastError();
-            CloseServiceHandle(scm);
-            return Err(format!("CreateServiceW failed: Win32 {err}"));
+            if err == ERROR_SERVICE_EXISTS {
+                svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+                if svc.is_null() {
+                    let oerr = GetLastError();
+                    CloseServiceHandle(scm);
+                    return Err(format!("OpenServiceW failed: Win32 {oerr}"));
+                }
+                let _ = ChangeServiceConfigW(
+                    svc,
+                    SERVICE_NO_CHANGE,
+                    SERVICE_NO_CHANGE,
+                    SERVICE_NO_CHANGE,
+                    bin_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    deps_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    display_w.as_ptr(),
+                );
+            } else {
+                CloseServiceHandle(scm);
+                return Err(format!("CreateServiceW failed: Win32 {err}"));
+            }
         }
 
         let sid_info = SERVICE_SID_INFO {
@@ -91,6 +119,49 @@ pub fn install_service() -> Result<(), String> {
 
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
+    }
+    Ok(())
+}
+
+pub fn ensure_service_running() -> Result<(), String> {
+    install_service()?;
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
+        if scm.is_null() {
+            return Err(format!(
+                "OpenSCManagerW failed (Administrator required): Win32 {}",
+                GetLastError()
+            ));
+        }
+        let name_w = to_wstr(SERVICE_NAME);
+        let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+        if svc.is_null() {
+            let err = GetLastError();
+            CloseServiceHandle(scm);
+            return Err(format!("OpenServiceW failed: Win32 {err}"));
+        }
+
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let running =
+            QueryServiceStatus(svc, &mut status) != 0 && status.dwCurrentState == SERVICE_RUNNING;
+        if !running && StartServiceW(svc, 0, std::ptr::null()) == 0 {
+            let err = GetLastError();
+            if err != ERROR_SERVICE_ALREADY_RUNNING {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return Err(format!("StartServiceW failed: Win32 {err}"));
+            }
+        }
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+
+        let pipe_w = to_wstr(PIPE_NAME);
+        for _ in 0..25 {
+            if WaitNamedPipeW(pipe_w.as_ptr(), 200) != 0 {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
     }
     Ok(())
 }

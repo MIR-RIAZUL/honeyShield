@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, Check, Copy, Cpu } from 'lucide-react';
+import { Activity, Check, Copy, Cpu, ShieldAlert } from 'lucide-react';
 import { getDictionary, type Locale } from '../i18n';
 import { isTauriRuntime } from '../lib/tauriBridge';
 import type { UiServiceProbe } from '../types/ipc';
@@ -9,6 +9,8 @@ interface DiagnosticsScreenProps {
   probe: UiServiceProbe | null;
   probing: boolean;
   onRefresh: () => void;
+  onStartService: () => void;
+  startingService: boolean;
 }
 
 export function DiagnosticsScreen({
@@ -16,6 +18,8 @@ export function DiagnosticsScreen({
   probe,
   probing,
   onRefresh,
+  onStartService,
+  startingService,
 }: DiagnosticsScreenProps) {
   const t = getDictionary(locale);
   const [copied, setCopied] = useState(false);
@@ -57,15 +61,25 @@ export function DiagnosticsScreen({
           <span>{probing ? t.common.checking : t.diagnostics.probeBtn}</span>
         </button>
 
+        {!probe?.serviceReachable && isTauriRuntime() && (
+          <button
+            type="button"
+            className="btn"
+            onClick={onStartService}
+            disabled={startingService}
+          >
+            <ShieldAlert size={15} aria-hidden="true" />
+            <span>{startingService ? t.common.checking : t.dashboard.startServiceBtn}</span>
+          </button>
+        )}
+
         <button type="button" className="btn" onClick={() => void handleCopy()}>
           {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
           <span>{copied ? t.diagnostics.copiedBtn : t.diagnostics.copyBtn}</span>
         </button>
       </div>
 
-      {!isTauriRuntime() && (
-        <p className="muted-text">{t.diagnostics.browserOnlyNote}</p>
-      )}
+      {!isTauriRuntime() && <p className="muted-text">{t.diagnostics.browserOnlyNote}</p>}
 
       <div className="card-grid">
         <article className="card">
@@ -105,6 +119,8 @@ export function DiagnosticsScreen({
               <dd>{diag ? (diag.wfpReachable ? t.common.yes : t.common.no) : t.common.unknown}</dd>
               <dt>{t.diagnostics.dllLabel}</dt>
               <dd>{diag ? (diag.wireguardDllPresent ? t.common.yes : t.common.no) : t.common.unknown}</dd>
+              <dt>{t.diagnostics.driverVerLabel}</dt>
+              <dd className="mono">{diag?.wireguardDriverVersion ?? t.common.unknown}</dd>
               <dt>{t.diagnostics.filtersLabel}</dt>
               <dd className="mono">{diag ? diag.activeHoneyshieldFilters : 0}</dd>
             </dl>

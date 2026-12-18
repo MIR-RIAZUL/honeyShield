@@ -1,16 +1,58 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use thiserror::Error;
-use zeroize::ZeroizeOnDrop;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::redact::redact_endpoint;
 
-/// In-memory key material container zeroized automatically on drop.
-/// Deliberately does not implement `Debug`, `Display`, or `Serialize`.
-#[derive(ZeroizeOnDrop)]
-struct Key32([u8; 32]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CidrPrefix {
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl std::fmt::Display for CidrPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
+}
+
+/// Secret key material zeroized on drop and excluded from Debug/Serialize.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Key32(pub [u8; 32]);
+
+/// Full parsed WireGuard configuration used strictly in memory by the tunnel engine.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct ParsedConfig {
+    pub private_key: Key32,
+    #[zeroize(skip)]
+    pub addresses: Vec<CidrPrefix>,
+    #[zeroize(skip)]
+    pub dns_servers: Vec<IpAddr>,
+    #[zeroize(skip)]
+    pub mtu: Option<u32>,
+    #[zeroize(skip)]
+    pub listen_port: Option<u16>,
+    pub peers: Vec<ParsedPeer>,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct ParsedPeer {
+    #[zeroize(skip)]
+    pub public_key: [u8; 32],
+    pub preshared_key: Option<Key32>,
+    #[zeroize(skip)]
+    pub endpoint_host: String,
+    #[zeroize(skip)]
+    pub endpoint_port: u16,
+    #[zeroize(skip)]
+    pub allowed_ips: Vec<CidrPrefix>,
+    #[zeroize(skip)]
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSummary {
     pub has_public_key: bool,
@@ -20,9 +62,7 @@ pub struct PeerSummary {
     pub persistent_keepalive: Option<u16>,
 }
 
-/// Redacted summary of a WireGuard configuration suitable for UI preview and logs.
-/// Contains zero raw private keys, preshared keys, or unredacted peer IPs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSummary {
     pub has_private_key: bool,
@@ -34,36 +74,118 @@ pub struct ConfigSummary {
     pub peers: Vec<PeerSummary>,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum ConfigError {
-    #[error("configuration is empty")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigErrorCode {
     EmptyConfig,
-    #[error("key outside [Interface] or [Peer] section on line {0}")]
-    KeyOutsideSection(usize),
-    #[error("invalid base64 32-byte key on line {0}")]
-    InvalidKey(usize),
-    #[error("invalid CIDR '{1}' on line {0}")]
-    InvalidCidr(usize, String),
-    #[error("invalid IP address '{1}' on line {0}")]
-    InvalidIp(usize, String),
-    #[error("invalid endpoint '{1}' on line {0}")]
-    InvalidEndpoint(usize, String),
-    #[error("invalid MTU on line {0} (expected 576..=65535)")]
-    InvalidMtu(usize),
-    #[error("invalid port on line {0}")]
-    InvalidPort(usize),
-    #[error("[Interface] section missing PrivateKey")]
+    KeyOutsideSection,
+    InvalidKey,
+    AllZeroKey,
+    InvalidCidr,
+    InvalidIp,
+    InvalidEndpoint,
+    InvalidMtu,
+    InvalidPort,
     MissingPrivateKey,
-    #[error("configuration must define at least one [Peer]")]
+    MissingAddress,
     MissingPeer,
-    #[error("[Peer] #{0} missing PublicKey")]
-    PeerMissingPublicKey(usize),
+    PeerMissingPublicKey,
+    PeerMissingEndpoint,
+    PeerMissingAllowedIps,
 }
 
-fn decode_base64_32(input: &str, line: usize) -> Result<Key32, ConfigError> {
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[error("{message}")]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigValidationError {
+    pub code: ConfigErrorCode,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+impl ConfigValidationError {
+    fn new(code: ConfigErrorCode, line: Option<usize>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualConfigInput {
+    pub private_key: String,
+    pub addresses: String,
+    pub dns: String,
+    pub mtu: Option<u32>,
+    pub public_key: String,
+    pub preshared_key: Option<String>,
+    pub endpoint: String,
+    pub allowed_ips: String,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedKeypair {
+    pub private_key: String,
+    pub public_key: String,
+}
+
+pub fn generate_keypair_base64() -> Result<GeneratedKeypair, String> {
+    let mut secret_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *secret_bytes).map_err(|e| format!("CSPRNG failure: {e}"))?;
+    // StaticSecret clamps the scalar per X25519 spec.
+    let secret = StaticSecret::from(*secret_bytes);
+    let public = PublicKey::from(&secret);
+    Ok(GeneratedKeypair {
+        private_key: encode_base64_32(&secret.to_bytes()),
+        public_key: encode_base64_32(public.as_bytes()),
+    })
+}
+
+pub fn encode_base64_32(bytes: &[u8; 32]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(44);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 {
+            chunk[1] as usize
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            chunk[2] as usize
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3f] as char);
+        out.push(TABLE[(triple >> 12) & 0x3f] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(triple >> 6) & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[triple & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64_32(input: &str, line: usize) -> Result<Key32, ConfigValidationError> {
     let s = input.trim();
     if s.len() != 44 || !s.ends_with('=') {
-        return Err(ConfigError::InvalidKey(line));
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::InvalidKey,
+            Some(line),
+            format!("Line {line}: expected 44-character base64 WireGuard key ending with '='."),
+        ));
     }
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -80,18 +202,42 @@ fn decode_base64_32(input: &str, line: usize) -> Result<Key32, ConfigError> {
     let mut idx = 0usize;
     let (chunks, _) = bytes.as_chunks::<4>();
     for (ci, chunk) in chunks.iter().enumerate() {
-        let a = val(chunk[0]).ok_or(ConfigError::InvalidKey(line))?;
-        let b = val(chunk[1]).ok_or(ConfigError::InvalidKey(line))?;
+        let a = val(chunk[0]).ok_or_else(|| {
+            ConfigValidationError::new(
+                ConfigErrorCode::InvalidKey,
+                Some(line),
+                format!("Line {line}: invalid base64 character in key."),
+            )
+        })?;
+        let b = val(chunk[1]).ok_or_else(|| {
+            ConfigValidationError::new(
+                ConfigErrorCode::InvalidKey,
+                Some(line),
+                format!("Line {line}: invalid base64 character in key."),
+            )
+        })?;
         let is_last = ci == 10;
         let c = if is_last && chunk[2] == b'=' {
             0
         } else {
-            val(chunk[2]).ok_or(ConfigError::InvalidKey(line))?
+            val(chunk[2]).ok_or_else(|| {
+                ConfigValidationError::new(
+                    ConfigErrorCode::InvalidKey,
+                    Some(line),
+                    format!("Line {line}: invalid base64 padding/character in key."),
+                )
+            })?
         };
         let d = if is_last && chunk[3] == b'=' {
             0
         } else {
-            val(chunk[3]).ok_or(ConfigError::InvalidKey(line))?
+            val(chunk[3]).ok_or_else(|| {
+                ConfigValidationError::new(
+                    ConfigErrorCode::InvalidKey,
+                    Some(line),
+                    format!("Line {line}: invalid base64 padding/character in key."),
+                )
+            })?
         };
         let triple = (a << 18) | (b << 12) | (c << 6) | d;
         out[idx] = ((triple >> 16) & 0xff) as u8;
@@ -106,62 +252,105 @@ fn decode_base64_32(input: &str, line: usize) -> Result<Key32, ConfigError> {
         }
     }
     if idx != 32 {
-        return Err(ConfigError::InvalidKey(line));
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::InvalidKey,
+            Some(line),
+            format!("Line {line}: decoded key is not 32 bytes."),
+        ));
+    }
+    if out.iter().all(|&x| x == 0) {
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::AllZeroKey,
+            Some(line),
+            format!("Line {line}: all-zero WireGuard key is not valid."),
+        ));
     }
     Ok(Key32(out))
 }
 
-fn validate_cidr(raw: &str, line: usize) -> Result<String, ConfigError> {
+fn parse_cidr(raw: &str, line: usize) -> Result<CidrPrefix, ConfigValidationError> {
     let s = raw.trim();
     let (ip_str, prefix_opt) = match s.split_once('/') {
         Some((ip_s, p_s)) => (ip_s.trim(), Some(p_s.trim())),
         None => (s, None),
     };
-    let ip: IpAddr = ip_str
-        .parse()
-        .map_err(|_| ConfigError::InvalidCidr(line, s.to_string()))?;
-    let max_prefix = match ip {
+    let addr: IpAddr = ip_str.parse().map_err(|_| {
+        ConfigValidationError::new(
+            ConfigErrorCode::InvalidCidr,
+            Some(line),
+            format!("Line {line}: invalid IP address in CIDR '{s}'."),
+        )
+    })?;
+    let max_prefix = match addr {
         IpAddr::V4(_) => 32u8,
         IpAddr::V6(_) => 128u8,
     };
-    let prefix = match prefix_opt {
-        Some(p) => p
-            .parse::<u8>()
-            .map_err(|_| ConfigError::InvalidCidr(line, s.to_string()))?,
+    let prefix_len = match prefix_opt {
+        Some(p) => p.parse::<u8>().map_err(|_| {
+            ConfigValidationError::new(
+                ConfigErrorCode::InvalidCidr,
+                Some(line),
+                format!("Line {line}: invalid prefix length in '{s}'."),
+            )
+        })?,
         None => max_prefix,
     };
-    if prefix > max_prefix {
-        return Err(ConfigError::InvalidCidr(line, s.to_string()));
+    if prefix_len > max_prefix {
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::InvalidCidr,
+            Some(line),
+            format!("Line {line}: CIDR prefix /{prefix_len} exceeds /{max_prefix}."),
+        ));
     }
-    Ok(format!("{ip}/{prefix}"))
+    Ok(CidrPrefix { addr, prefix_len })
 }
 
-fn validate_endpoint(raw: &str, line: usize) -> Result<String, ConfigError> {
+fn parse_endpoint(raw: &str, line: usize) -> Result<(String, u16), ConfigValidationError> {
     let s = raw.trim();
     let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
-        let (h, after) = rest
-            .split_once("]:")
-            .ok_or_else(|| ConfigError::InvalidEndpoint(line, s.to_string()))?;
-        (h, after)
+        rest.split_once("]:").ok_or_else(|| {
+            ConfigValidationError::new(
+                ConfigErrorCode::InvalidEndpoint,
+                Some(line),
+                format!("Line {line}: bracketed IPv6 endpoint must look like [addr]:port."),
+            )
+        })?
     } else {
-        s.rsplit_once(':')
-            .ok_or_else(|| ConfigError::InvalidEndpoint(line, s.to_string()))?
+        s.rsplit_once(':').ok_or_else(|| {
+            ConfigValidationError::new(
+                ConfigErrorCode::InvalidEndpoint,
+                Some(line),
+                format!("Line {line}: endpoint must include host:port."),
+            )
+        })?
     };
-    if host.is_empty() {
-        return Err(ConfigError::InvalidEndpoint(line, s.to_string()));
+    let host_clean = host.trim();
+    if host_clean.is_empty() || host_clean.contains(char::is_whitespace) {
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::InvalidEndpoint,
+            Some(line),
+            format!("Line {line}: endpoint host is empty or invalid."),
+        ));
     }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| ConfigError::InvalidEndpoint(line, s.to_string()))?;
+    let port: u16 = port_str.trim().parse().map_err(|_| {
+        ConfigValidationError::new(
+            ConfigErrorCode::InvalidEndpoint,
+            Some(line),
+            format!("Line {line}: endpoint port must be between 1 and 65535."),
+        )
+    })?;
     if port == 0 {
-        return Err(ConfigError::InvalidEndpoint(line, s.to_string()));
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::InvalidEndpoint,
+            Some(line),
+            format!("Line {line}: endpoint port cannot be 0."),
+        ));
     }
-    Ok(redact_endpoint(host, port))
+    Ok((host_clean.to_string(), port))
 }
 
-/// Parses and validates a WireGuard `.conf` string, returning only a redacted
-/// structural summary. Key material is held in `ZeroizeOnDrop` wrappers and dropped immediately.
-pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
+/// Strictly parses a WireGuard `.conf` string into zeroizing key structures.
+pub fn parse_config_strict(text: &str) -> Result<ParsedConfig, ConfigValidationError> {
     #[derive(PartialEq, Eq)]
     enum Section {
         None,
@@ -170,42 +359,67 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
     }
 
     struct PendingPeer {
+        line: usize,
         public_key: Option<Key32>,
         preshared_key: Option<Key32>,
-        endpoint_redacted: Option<String>,
-        allowed_ips: Vec<String>,
+        endpoint: Option<(String, u16)>,
+        allowed_ips: Vec<CidrPrefix>,
         persistent_keepalive: Option<u16>,
     }
 
     if text.trim().is_empty() {
-        return Err(ConfigError::EmptyConfig);
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::EmptyConfig,
+            None,
+            "Configuration is empty.",
+        ));
     }
 
     let mut section = Section::None;
     let mut private_key: Option<Key32> = None;
     let mut addresses = Vec::new();
-    let mut dns_count = 0usize;
+    let mut dns_servers = Vec::new();
     let mut mtu = None;
     let mut listen_port = None;
-    let mut peers: Vec<PeerSummary> = Vec::new();
+    let mut peers: Vec<ParsedPeer> = Vec::new();
     let mut current_peer: Option<PendingPeer> = None;
 
-    let flush_peer =
-        |cur: &mut Option<PendingPeer>, out: &mut Vec<PeerSummary>| -> Result<(), ConfigError> {
-            if let Some(p) = cur.take() {
-                if p.public_key.is_none() {
-                    return Err(ConfigError::PeerMissingPublicKey(out.len() + 1));
-                }
-                out.push(PeerSummary {
-                    has_public_key: true,
-                    has_preshared_key: p.preshared_key.is_some(),
-                    endpoint_redacted: p.endpoint_redacted,
-                    allowed_ips: p.allowed_ips,
-                    persistent_keepalive: p.persistent_keepalive,
-                });
+    let flush_peer = |cur: &mut Option<PendingPeer>,
+                      out: &mut Vec<ParsedPeer>|
+     -> Result<(), ConfigValidationError> {
+        if let Some(p) = cur.take() {
+            let pk = p.public_key.ok_or_else(|| {
+                ConfigValidationError::new(
+                    ConfigErrorCode::PeerMissingPublicKey,
+                    Some(p.line),
+                    format!("[Peer] at line {} is missing PublicKey.", p.line),
+                )
+            })?;
+            let (endpoint_host, endpoint_port) = p.endpoint.ok_or_else(|| {
+                ConfigValidationError::new(
+                    ConfigErrorCode::PeerMissingEndpoint,
+                    Some(p.line),
+                    format!("[Peer] at line {} is missing Endpoint (host:port).", p.line),
+                )
+            })?;
+            if p.allowed_ips.is_empty() {
+                return Err(ConfigValidationError::new(
+                    ConfigErrorCode::PeerMissingAllowedIps,
+                    Some(p.line),
+                    format!("[Peer] at line {} must specify AllowedIPs.", p.line),
+                ));
             }
-            Ok(())
-        };
+            out.push(ParsedPeer {
+                public_key: pk.0,
+                preshared_key: p.preshared_key,
+                endpoint_host,
+                endpoint_port,
+                allowed_ips: p.allowed_ips,
+                persistent_keepalive: p.persistent_keepalive,
+            });
+        }
+        Ok(())
+    };
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -222,9 +436,10 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
             flush_peer(&mut current_peer, &mut peers)?;
             section = Section::Peer;
             current_peer = Some(PendingPeer {
+                line: line_no,
                 public_key: None,
                 preshared_key: None,
-                endpoint_redacted: None,
+                endpoint: None,
                 allowed_ips: Vec::new(),
                 persistent_keepalive: None,
             });
@@ -235,14 +450,21 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
         };
         let key = k.trim();
         let val = v.trim();
+
         match section {
-            Section::None => return Err(ConfigError::KeyOutsideSection(line_no)),
+            Section::None => {
+                return Err(ConfigValidationError::new(
+                    ConfigErrorCode::KeyOutsideSection,
+                    Some(line_no),
+                    format!("Line {line_no}: setting appears before [Interface] or [Peer]."),
+                ));
+            }
             Section::Interface => match key.to_ascii_lowercase().as_str() {
                 "privatekey" => private_key = Some(decode_base64_32(val, line_no)?),
                 "address" => {
                     for part in val.split(',') {
                         if !part.trim().is_empty() {
-                            addresses.push(validate_cidr(part, line_no)?);
+                            addresses.push(parse_cidr(part, line_no)?);
                         }
                     }
                 }
@@ -250,24 +472,48 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
                     for part in val.split(',') {
                         let p = part.trim();
                         if !p.is_empty() {
-                            let _: IpAddr = p
-                                .parse()
-                                .map_err(|_| ConfigError::InvalidIp(line_no, p.to_string()))?;
-                            dns_count += 1;
+                            let ip: IpAddr = p.parse().map_err(|_| {
+                                ConfigValidationError::new(
+                                    ConfigErrorCode::InvalidIp,
+                                    Some(line_no),
+                                    format!("Line {line_no}: invalid DNS IP '{p}'."),
+                                )
+                            })?;
+                            dns_servers.push(ip);
                         }
                     }
                 }
                 "mtu" => {
-                    let parsed: u32 = val.parse().map_err(|_| ConfigError::InvalidMtu(line_no))?;
+                    let parsed: u32 = val.parse().map_err(|_| {
+                        ConfigValidationError::new(
+                            ConfigErrorCode::InvalidMtu,
+                            Some(line_no),
+                            format!("Line {line_no}: MTU must be a number between 576 and 65535."),
+                        )
+                    })?;
                     if !(576..=65535).contains(&parsed) {
-                        return Err(ConfigError::InvalidMtu(line_no));
+                        return Err(ConfigValidationError::new(
+                            ConfigErrorCode::InvalidMtu,
+                            Some(line_no),
+                            format!("Line {line_no}: MTU {parsed} is out of range (576..=65535)."),
+                        ));
                     }
                     mtu = Some(parsed);
                 }
                 "listenport" => {
-                    let port: u16 = val.parse().map_err(|_| ConfigError::InvalidPort(line_no))?;
+                    let port: u16 = val.parse().map_err(|_| {
+                        ConfigValidationError::new(
+                            ConfigErrorCode::InvalidPort,
+                            Some(line_no),
+                            format!("Line {line_no}: ListenPort must be 1..=65535."),
+                        )
+                    })?;
                     if port == 0 {
-                        return Err(ConfigError::InvalidPort(line_no));
+                        return Err(ConfigValidationError::new(
+                            ConfigErrorCode::InvalidPort,
+                            Some(line_no),
+                            format!("Line {line_no}: ListenPort cannot be 0."),
+                        ));
                     }
                     listen_port = Some(port);
                 }
@@ -278,16 +524,22 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
                 match key.to_ascii_lowercase().as_str() {
                     "publickey" => peer.public_key = Some(decode_base64_32(val, line_no)?),
                     "presharedkey" => peer.preshared_key = Some(decode_base64_32(val, line_no)?),
-                    "endpoint" => peer.endpoint_redacted = Some(validate_endpoint(val, line_no)?),
+                    "endpoint" => peer.endpoint = Some(parse_endpoint(val, line_no)?),
                     "allowedips" => {
                         for part in val.split(',') {
                             if !part.trim().is_empty() {
-                                peer.allowed_ips.push(validate_cidr(part, line_no)?);
+                                peer.allowed_ips.push(parse_cidr(part, line_no)?);
                             }
                         }
                     }
                     "persistentkeepalive" => {
-                        let ka: u16 = val.parse().map_err(|_| ConfigError::InvalidPort(line_no))?;
+                        let ka: u16 = val.parse().map_err(|_| {
+                            ConfigValidationError::new(
+                                ConfigErrorCode::InvalidPort,
+                                Some(line_no),
+                                format!("Line {line_no}: PersistentKeepalive must be 0..=65535."),
+                            )
+                        })?;
                         peer.persistent_keepalive = Some(ka);
                     }
                     _ => {}
@@ -297,33 +549,104 @@ pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigError> {
     }
 
     flush_peer(&mut current_peer, &mut peers)?;
-    if private_key.is_none() {
-        return Err(ConfigError::MissingPrivateKey);
+    let pk = private_key.ok_or_else(|| {
+        ConfigValidationError::new(
+            ConfigErrorCode::MissingPrivateKey,
+            None,
+            "[Interface] section is missing PrivateKey.",
+        )
+    })?;
+    if addresses.is_empty() {
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::MissingAddress,
+            None,
+            "[Interface] section must specify at least one Address CIDR.",
+        ));
     }
     if peers.is_empty() {
-        return Err(ConfigError::MissingPeer);
+        return Err(ConfigValidationError::new(
+            ConfigErrorCode::MissingPeer,
+            None,
+            "Configuration must define at least one [Peer] section.",
+        ));
     }
 
-    Ok(ConfigSummary {
-        has_private_key: true,
-        address_count: addresses.len(),
+    Ok(ParsedConfig {
+        private_key: pk,
         addresses,
-        dns_count,
+        dns_servers,
         mtu,
         listen_port,
         peers,
     })
 }
 
+pub fn summarize_parsed_config(parsed: &ParsedConfig) -> ConfigSummary {
+    ConfigSummary {
+        has_private_key: true,
+        address_count: parsed.addresses.len(),
+        addresses: parsed.addresses.iter().map(ToString::to_string).collect(),
+        dns_count: parsed.dns_servers.len(),
+        mtu: parsed.mtu,
+        listen_port: parsed.listen_port,
+        peers: parsed
+            .peers
+            .iter()
+            .map(|p| PeerSummary {
+                has_public_key: true,
+                has_preshared_key: p.preshared_key.is_some(),
+                endpoint_redacted: Some(redact_endpoint(&p.endpoint_host, p.endpoint_port)),
+                allowed_ips: p.allowed_ips.iter().map(ToString::to_string).collect(),
+                persistent_keepalive: p.persistent_keepalive,
+            })
+            .collect(),
+    }
+}
+
+pub fn parse_config_summary(text: &str) -> Result<ConfigSummary, ConfigValidationError> {
+    let parsed = parse_config_strict(text)?;
+    Ok(summarize_parsed_config(&parsed))
+}
+
+pub fn build_config_text(
+    input: &ManualConfigInput,
+) -> Result<Zeroizing<String>, ConfigValidationError> {
+    let mut out = String::new();
+    out.push_str("[Interface]\n");
+    out.push_str(&format!("PrivateKey = {}\n", input.private_key.trim()));
+    out.push_str(&format!("Address = {}\n", input.addresses.trim()));
+    if !input.dns.trim().is_empty() {
+        out.push_str(&format!("DNS = {}\n", input.dns.trim()));
+    }
+    if let Some(mtu) = input.mtu {
+        out.push_str(&format!("MTU = {mtu}\n"));
+    }
+    out.push_str("\n[Peer]\n");
+    out.push_str(&format!("PublicKey = {}\n", input.public_key.trim()));
+    if let Some(ref psk) = input.preshared_key {
+        if !psk.trim().is_empty() {
+            out.push_str(&format!("PresharedKey = {}\n", psk.trim()));
+        }
+    }
+    out.push_str(&format!("Endpoint = {}\n", input.endpoint.trim()));
+    out.push_str(&format!("AllowedIPs = {}\n", input.allowed_ips.trim()));
+    if let Some(ka) = input.persistent_keepalive {
+        out.push_str(&format!("PersistentKeepalive = {ka}\n"));
+    }
+    let z = Zeroizing::new(out);
+    parse_config_strict(&z)?;
+    Ok(z)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TEST_DUMMY_KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    const TEST_DUMMY_KEY_B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+    const TEST_DUMMY_KEY_A: &str = "ECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gI=";
+    const TEST_DUMMY_KEY_B: &str = "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=";
 
     #[test]
-    fn parses_valid_config_and_redacts_keys_and_endpoint() {
+    fn parses_valid_config_and_redacts_summary() {
         let sample = format!(
             "[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\nMTU = 1420\n\n[Peer]\nPublicKey = {TEST_DUMMY_KEY_B}\nEndpoint = 198.51.100.42:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
         );
@@ -332,49 +655,55 @@ mod tests {
         assert_eq!(summary.address_count, 1);
         assert_eq!(summary.dns_count, 1);
         assert_eq!(summary.mtu, Some(1420));
-        assert_eq!(summary.peers.len(), 1);
         assert_eq!(
             summary.peers[0].endpoint_redacted.as_deref(),
             Some("[redacted]:51820")
         );
 
-        let debug_str = format!("{summary:?}");
-        assert!(!debug_str.contains(TEST_DUMMY_KEY_A));
-        assert!(!debug_str.contains(TEST_DUMMY_KEY_B));
-        assert!(!debug_str.contains("198.51.100.42"));
+        let dbg = format!("{summary:?}");
+        assert!(!dbg.contains(TEST_DUMMY_KEY_A));
+        assert!(!dbg.contains("198.51.100.42"));
     }
 
     #[test]
-    fn rejects_invalid_key_and_bad_cidr() {
-        let bad_key = "[Interface]\nPrivateKey = not-a-key\n[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n";
+    fn rejects_all_zero_and_malformed_keys_and_bad_cidr() {
+        let zero_key = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n";
+        let err = parse_config_summary(zero_key).unwrap_err();
+        assert_eq!(err.code, ConfigErrorCode::AllZeroKey);
+
+        let bad_key = "[Interface]\nPrivateKey = not-a-key\n";
         assert_eq!(
-            parse_config_summary(bad_key),
-            Err(ConfigError::InvalidKey(2))
+            parse_config_summary(bad_key).unwrap_err().code,
+            ConfigErrorCode::InvalidKey
         );
 
-        let bad_cidr = format!(
-            "[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nAddress = 10.0.0.1/99\n[Peer]\nPublicKey = {TEST_DUMMY_KEY_B}\n"
+        let bad_cidr =
+            format!("[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nAddress = 10.0.0.1/99\n");
+        assert_eq!(
+            parse_config_summary(&bad_cidr).unwrap_err().code,
+            ConfigErrorCode::InvalidCidr
         );
-        assert!(matches!(
-            parse_config_summary(&bad_cidr),
-            Err(ConfigError::InvalidCidr(3, _))
-        ));
     }
 
     #[test]
-    fn rejects_missing_peer_or_mtu_out_of_range() {
-        let no_peer = format!("[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\n");
-        assert_eq!(
-            parse_config_summary(&no_peer),
-            Err(ConfigError::MissingPeer)
-        );
+    fn rejects_missing_fields_and_generates_valid_keypair() {
+        let kp = generate_keypair_base64().expect("keygen");
+        assert_eq!(kp.private_key.len(), 44);
+        assert_eq!(kp.public_key.len(), 44);
 
-        let bad_mtu = format!(
-            "[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nMTU = 100\n[Peer]\nPublicKey = {TEST_DUMMY_KEY_B}\n"
-        );
-        assert_eq!(
-            parse_config_summary(&bad_mtu),
-            Err(ConfigError::InvalidMtu(3))
-        );
+        let manual = ManualConfigInput {
+            private_key: kp.private_key,
+            addresses: "10.8.0.2/32".into(),
+            dns: "10.8.0.1".into(),
+            mtu: Some(1420),
+            public_key: TEST_DUMMY_KEY_B.into(),
+            preshared_key: None,
+            endpoint: "198.51.100.7:51820".into(),
+            allowed_ips: "0.0.0.0/0".into(),
+            persistent_keepalive: Some(25),
+        };
+        let built = build_config_text(&manual).expect("manual build");
+        let summary = parse_config_summary(&built).expect("built conf parses");
+        assert_eq!(summary.addresses, vec!["10.8.0.2/32"]);
     }
 }

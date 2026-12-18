@@ -16,7 +16,15 @@ pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
     let frame = encode_frame(req).map_err(|e| e.to_string())?;
 
     unsafe {
-        if WaitNamedPipeW(pipe_w.as_ptr(), 400) == 0 {
+        let mut waited = false;
+        for _ in 0..3 {
+            if WaitNamedPipeW(pipe_w.as_ptr(), 400) != 0 {
+                waited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !waited {
             let err = GetLastError();
             return Err(format!(
                 "HoneyShieldService pipe unavailable (Win32 {err}). Service is not running."

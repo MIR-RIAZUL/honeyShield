@@ -1,11 +1,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::thread;
 
 use honeyshield_shared::{
-    decode_frame, encode_frame, validate_request, ConnectionState, DiagnosticsSnapshot,
-    IpcErrorCode, IpcRequest, IpcResponse, KillSwitchMode, ServiceStatusSnapshot,
-    IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES, PIPE_NAME,
+    decode_frame, encode_frame, validate_request, DiagnosticsSnapshot, IpcErrorCode, IpcRequest,
+    IpcResponse, IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES, PIPE_NAME,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED,
@@ -25,42 +25,25 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
+use zeroize::Zeroizing;
 
+use crate::tunnel_supervisor::{SupervisorCmd, TunnelSupervisor};
 use crate::wfp_cleanup::inspect_wfp_state;
+use crate::wireguard_nt::snapshot_logs;
 
-/// SDDL for `\\.\pipe\HoneyShieldService`:
-/// - Explicitly denies Anonymous (`NU`) all access and denies `Authenticated Users` (`AU`)
-///   `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) to prevent pipe-squatting.
-/// - Grants `LocalSystem` (`SY`) and `Built-in Administrators` (`BA`) `GENERIC_ALL`.
-/// - Grants `Authenticated Users` (`AU`) `0x0012019B` (read/write data & attributes,
-///   no `FILE_CREATE_PIPE_INSTANCE`, no `WRITE_DAC`, no `WRITE_OWNER`).
-pub const PIPE_SDDL: &str =
-    "D:(D;;FA;;;NU)(D;;0x0004;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;AU)";
+pub const PIPE_SDDL: &str = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;AU)";
 
 #[derive(Debug, Clone)]
 pub struct ClientIdentity {
     pub pid: u32,
     pub session_id: u32,
     pub authenticated: bool,
-}
-
-#[derive(Default)]
-pub struct ServiceState {
-    pub kill_switch: KillSwitchMode,
-}
-
-impl ServiceState {
-    pub fn new() -> Self {
-        Self {
-            kill_switch: KillSwitchMode::Off,
-        }
-    }
 }
 
 fn to_wstr(s: &str) -> Vec<u16> {
@@ -210,7 +193,7 @@ unsafe fn verify_pipe_client(pipe: HANDLE) -> Result<ClientIdentity, String> {
 
 pub fn dispatch_request(
     req: IpcRequest,
-    state: &Arc<Mutex<ServiceState>>,
+    supervisor: &TunnelSupervisor,
     client: Option<&ClientIdentity>,
 ) -> IpcResponse {
     if let Err(e) = validate_request(&req) {
@@ -225,40 +208,42 @@ pub fn dispatch_request(
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: IPC_PROTOCOL_VERSION,
         },
-        IpcRequest::GetStatus => {
-            let ks = state
-                .lock()
-                .map(|s| s.kill_switch)
-                .unwrap_or(KillSwitchMode::Off);
-            IpcResponse::Status(ServiceStatusSnapshot {
-                state: ConnectionState::Disconnected,
-                kill_switch: ks,
-                active_profile: None,
-                tx_bytes: 0,
-                rx_bytes: 0,
-                last_handshake_unix: None,
-                engine_wired: false,
-                note: "Prompt 2 IPC skeleton active; WireGuardNT dataplane wires in Prompt 3."
-                    .to_string(),
-            })
+        IpcRequest::GetStatus => IpcResponse::Status(supervisor.snapshot()),
+        IpcRequest::Connect {
+            profile_id,
+            profile_name,
+            config_text,
+        } => {
+            let z = Zeroizing::new(config_text.as_str().to_string());
+            match supervisor.send(SupervisorCmd::Connect {
+                profile_id,
+                profile_name: profile_name.clone(),
+                config_text: z,
+            }) {
+                Ok(()) => IpcResponse::Ack {
+                    message: format!("Connecting '{profile_name}' via WireGuardNT..."),
+                },
+                Err(e) => IpcResponse::Error {
+                    code: IpcErrorCode::ServiceError,
+                    message: e,
+                },
+            }
         }
-        IpcRequest::Connect { profile_name } => IpcResponse::Error {
-            code: IpcErrorCode::EngineNotWired,
-            message: format!(
-                "Connect request validated for '{profile_name}', but tunnel engine is not wired in Prompt 2."
-            ),
-        },
-        IpcRequest::Disconnect => IpcResponse::Ack {
-            message: "Already disconnected (Prompt 2 IPC skeleton).".to_string(),
+        IpcRequest::Disconnect => match supervisor.send(SupervisorCmd::Disconnect) {
+            Ok(()) => IpcResponse::Ack {
+                message: "Disconnecting tunnel...".to_string(),
+            },
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
         },
         IpcRequest::SetKillSwitch { mode } => {
-            if let Ok(mut guard) = state.lock() {
-                guard.kill_switch = mode;
-            }
+            supervisor.set_kill_switch_mode(mode);
             IpcResponse::KillSwitchUpdated {
                 mode,
                 applied: false,
-                note: "Recorded desired kill-switch mode in skeleton; WFP enforcement wires in Prompt 4.".to_string(),
+                note: "Recorded kill-switch preference; standalone persistent WFP rules ship in Prompt 4 (dynamic tunnel isolation is active during full-tunnel connections).".to_string(),
             }
         }
         IpcRequest::Diagnostics => {
@@ -278,9 +263,11 @@ pub fn dispatch_request(
                 client_authenticated: client.map(|c| c.authenticated).unwrap_or(false),
                 wfp_reachable,
                 wireguard_dll_present,
+                wireguard_driver_version: TunnelSupervisor::driver_version_string(),
                 active_honeyshield_filters,
             })
         }
+        IpcRequest::GetLogs => IpcResponse::Logs(snapshot_logs()),
     }
 }
 
@@ -329,27 +316,33 @@ unsafe fn write_all_bytes(pipe: HANDLE, buf: &[u8]) -> Result<(), u32> {
     Ok(())
 }
 
-fn handle_client_session(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>) {
+fn handle_client_session(pipe: HANDLE, supervisor: &Arc<TunnelSupervisor>) {
     unsafe {
-        let client = match verify_pipe_client(pipe) {
-            Ok(c) => c,
-            Err(msg) => {
-                let resp = IpcResponse::Error {
-                    code: IpcErrorCode::UnauthorizedClient,
-                    message: msg,
-                };
-                if let Ok(frame) = encode_frame(&resp) {
-                    let _ = write_all_bytes(pipe, &frame);
-                }
-                return;
-            }
-        };
+        let mut client: Option<ClientIdentity> = None;
 
         loop {
             let mut hdr = [0u8; 4];
             if read_exact_bytes(pipe, &mut hdr).is_err() {
                 break;
             }
+            // ImpersonateNamedPipeClient fails with ERROR_CANNOT_IMPERSONATE (1368)
+            // until at least one byte has been read from the pipe after connect.
+            if client.is_none() {
+                match verify_pipe_client(pipe) {
+                    Ok(c) => client = Some(c),
+                    Err(msg) => {
+                        let resp = IpcResponse::Error {
+                            code: IpcErrorCode::UnauthorizedClient,
+                            message: msg,
+                        };
+                        if let Ok(frame) = encode_frame(&resp) {
+                            let _ = write_all_bytes(pipe, &frame);
+                        }
+                        break;
+                    }
+                }
+            }
+
             let len = u32::from_le_bytes(hdr) as usize;
             if len > MAX_IPC_FRAME_BYTES {
                 let resp = IpcResponse::Error {
@@ -361,14 +354,14 @@ fn handle_client_session(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>) {
                 }
                 break;
             }
-            let mut frame = vec![0u8; 4 + len];
+            let mut frame = Zeroizing::new(vec![0u8; 4 + len]);
             frame[..4].copy_from_slice(&hdr);
             if read_exact_bytes(pipe, &mut frame[4..]).is_err() {
                 break;
             }
 
             let response = match decode_frame::<IpcRequest>(&frame) {
-                Ok(req) => dispatch_request(req, state, Some(&client)),
+                Ok(req) => dispatch_request(req, supervisor, client.as_ref()),
                 Err(e) => IpcResponse::Error {
                     code: IpcErrorCode::InvalidFrame,
                     message: e.to_string(),
@@ -387,47 +380,80 @@ fn handle_client_session(pipe: HANDLE, state: &Arc<Mutex<ServiceState>>) {
     }
 }
 
-/// Runs the blocking Named Pipe IPC server loop until `stop_flag` becomes true.
-pub fn run_pipe_server(stop_flag: Arc<AtomicBool>) -> Result<(), String> {
+struct SendPipeHandle(HANDLE);
+unsafe impl Send for SendPipeHandle {}
+
+unsafe fn create_pipe_instance(
+    sd: &OwnedSecurityDescriptor,
+    pipe_name: &[u16],
+    first_instance: bool,
+) -> Result<HANDLE, String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.ptr,
+        bInheritHandle: 0,
+    };
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
+    let pipe = CreateNamedPipeW(
+        pipe_name.as_ptr(),
+        open_mode,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_UNLIMITED_INSTANCES,
+        MAX_IPC_FRAME_BYTES as u32,
+        MAX_IPC_FRAME_BYTES as u32,
+        0,
+        &sa,
+    );
+    if pipe == INVALID_HANDLE_VALUE {
+        return Err(format!("CreateNamedPipeW failed: Win32 {}", GetLastError()));
+    }
+    Ok(pipe)
+}
+
+pub fn run_pipe_server(
+    stop_flag: Arc<AtomicBool>,
+    supervisor: Arc<TunnelSupervisor>,
+) -> Result<(), String> {
+    run_pipe_server_named(PIPE_NAME, stop_flag, supervisor)
+}
+
+pub fn run_pipe_server_named(
+    name: &str,
+    stop_flag: Arc<AtomicBool>,
+    supervisor: Arc<TunnelSupervisor>,
+) -> Result<(), String> {
     let sd = build_pipe_security_descriptor()?;
-    let pipe_name = to_wstr(PIPE_NAME);
-    let state = Arc::new(Mutex::new(ServiceState::new()));
-    let mut first_instance = true;
+    let pipe_name = to_wstr(name);
+    let mut current_pipe = unsafe { create_pipe_instance(&sd, &pipe_name, true)? };
 
     while !stop_flag.load(Ordering::SeqCst) {
         unsafe {
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.ptr,
-                bInheritHandle: 0,
-            };
-            let open_mode = if first_instance {
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-            } else {
-                PIPE_ACCESS_DUPLEX
-            };
-            let pipe = CreateNamedPipeW(
-                pipe_name.as_ptr(),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                4,
-                MAX_IPC_FRAME_BYTES as u32,
-                MAX_IPC_FRAME_BYTES as u32,
-                0,
-                &sa,
-            );
-            if pipe == INVALID_HANDLE_VALUE {
-                return Err(format!("CreateNamedPipeW failed: Win32 {}", GetLastError()));
-            }
-            first_instance = false;
-
-            let connected = ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0
+            let connected = ConnectNamedPipe(current_pipe, std::ptr::null_mut()) != 0
                 || GetLastError() == ERROR_PIPE_CONNECTED;
-            if connected && !stop_flag.load(Ordering::SeqCst) {
-                handle_client_session(pipe, &state);
-                DisconnectNamedPipe(pipe);
+            if stop_flag.load(Ordering::SeqCst) {
+                CloseHandle(current_pipe);
+                break;
             }
-            CloseHandle(pipe);
+            // Pre-create next listening pipe instance before spawning worker so
+            // back-to-back clients never hit ERROR_FILE_NOT_FOUND between handoffs.
+            let next_pipe = create_pipe_instance(&sd, &pipe_name, false);
+            if connected {
+                let sup_bg = Arc::clone(&supervisor);
+                let send_pipe = SendPipeHandle(current_pipe);
+                thread::spawn(move || {
+                    let h = send_pipe;
+                    handle_client_session(h.0, &sup_bg);
+                    DisconnectNamedPipe(h.0);
+                    CloseHandle(h.0);
+                });
+            } else {
+                CloseHandle(current_pipe);
+            }
+            current_pipe = next_pipe?;
         }
     }
     Ok(())
@@ -436,6 +462,7 @@ pub fn run_pipe_server(stop_flag: Arc<AtomicBool>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use honeyshield_shared::SensitiveString;
 
     #[test]
     fn pipe_sddl_parses_into_valid_security_descriptor() {
@@ -444,45 +471,81 @@ mod tests {
     }
 
     #[test]
-    fn whitelisted_commands_dispatch_safely() {
-        let state = Arc::new(Mutex::new(ServiceState::new()));
+    fn whitelisted_commands_dispatch_to_supervisor() {
+        let sup = TunnelSupervisor::start();
         let client = ClientIdentity {
             pid: 4242,
             session_id: 1,
             authenticated: true,
         };
 
-        let pong = dispatch_request(IpcRequest::Ping, &state, Some(&client));
+        let pong = dispatch_request(IpcRequest::Ping, &sup, Some(&client));
         assert!(matches!(pong, IpcResponse::Pong { .. }));
 
-        let connect = dispatch_request(
+        let bad_connect = dispatch_request(
             IpcRequest::Connect {
-                profile_name: "../bad".into(),
+                profile_id: "../bad".into(),
+                profile_name: "ok".into(),
+                config_text: SensitiveString::new("x".into()),
             },
-            &state,
+            &sup,
             Some(&client),
         );
         assert!(matches!(
-            connect,
+            bad_connect,
             IpcResponse::Error {
                 code: IpcErrorCode::ValidationError,
                 ..
             }
         ));
 
-        let valid_connect = dispatch_request(
-            IpcRequest::Connect {
-                profile_name: "office-tunnel".into(),
-            },
-            &state,
-            Some(&client),
-        );
-        assert!(matches!(
-            valid_connect,
-            IpcResponse::Error {
-                code: IpcErrorCode::EngineNotWired,
-                ..
-            }
-        ));
+        let status = dispatch_request(IpcRequest::GetStatus, &sup, Some(&client));
+        assert!(matches!(status, IpcResponse::Status(_)));
+        let _ = sup.send(SupervisorCmd::Shutdown);
+    }
+
+    #[test]
+    fn loopback_single_session_authenticates_after_first_read() {
+        use std::io::{Read, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let pipe_path = format!(r"\\.\pipe\HoneyShieldUnitLoop_{}", std::process::id());
+        let sd = build_pipe_security_descriptor().expect("sddl");
+        let pipe_w = to_wstr(&pipe_path);
+        let pipe =
+            unsafe { create_pipe_instance(&sd, &pipe_w, true).expect("first instance succeeds") };
+        let sup = Arc::new(TunnelSupervisor::start());
+        let sup_srv = Arc::clone(&sup);
+        let send_pipe = SendPipeHandle(pipe);
+        let srv = thread::spawn(move || unsafe {
+            let h = send_pipe;
+            let conn = ConnectNamedPipe(h.0, std::ptr::null_mut()) != 0
+                || GetLastError() == ERROR_PIPE_CONNECTED;
+            assert!(conn);
+            handle_client_session(h.0, &sup_srv);
+            DisconnectNamedPipe(h.0);
+            CloseHandle(h.0);
+        });
+
+        let req_bytes = encode_frame(&IpcRequest::Ping).expect("encode ping");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(0)
+            .open(&pipe_path)
+            .expect("open pipe client");
+        f.write_all(&req_bytes).expect("write ping");
+        f.flush().expect("flush");
+        let mut hdr = [0u8; 4];
+        f.read_exact(&mut hdr).expect("read resp hdr");
+        let len = u32::from_le_bytes(hdr) as usize;
+        let mut resp_frame = vec![0u8; 4 + len];
+        resp_frame[..4].copy_from_slice(&hdr);
+        f.read_exact(&mut resp_frame[4..]).expect("read resp body");
+        let resp = decode_frame::<IpcResponse>(&resp_frame).expect("decode pong");
+        assert!(matches!(resp, IpcResponse::Pong { .. }));
+        drop(f);
+        srv.join().expect("server thread");
+        let _ = sup.send(SupervisorCmd::Shutdown);
     }
 }

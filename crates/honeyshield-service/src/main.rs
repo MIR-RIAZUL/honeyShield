@@ -1,9 +1,17 @@
 #[cfg(windows)]
 mod ipc_server;
 #[cfg(windows)]
+mod netconfig;
+#[cfg(windows)]
 mod service_mgr;
 #[cfg(windows)]
+mod tunnel_supervisor;
+#[cfg(windows)]
 mod wfp_cleanup;
+#[cfg(windows)]
+mod wfp_tunnel;
+#[cfg(windows)]
+mod wireguard_nt;
 
 #[cfg(windows)]
 mod windows_app {
@@ -13,18 +21,26 @@ mod windows_app {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     use crate::ipc_server::run_pipe_server;
-    use crate::service_mgr::{install_service, uninstall_service, SERVICE_NAME};
+    use crate::service_mgr::{
+        ensure_service_running, install_service, uninstall_service, SERVICE_NAME,
+    };
+    use crate::tunnel_supervisor::{SupervisorCmd, TunnelSupervisor};
     use crate::wfp_cleanup::cleanup_honeyshield_wfp;
+
+    const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+    const PBT_APMRESUMESUSPEND: u32 = 0x0007;
 
     static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = std::ptr::null_mut();
     static mut STOP_FLAG: Option<Arc<AtomicBool>> = None;
+    static mut SUPERVISOR_REF: Option<Arc<TunnelSupervisor>> = None;
 
     unsafe fn set_status(state: u32, controls_accepted: u32, win32_exit_code: u32) {
         if STATUS_HANDLE.is_null() {
@@ -44,7 +60,7 @@ mod windows_app {
 
     unsafe extern "system" fn service_ctrl_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut std::ffi::c_void,
         _context: *mut std::ffi::c_void,
     ) -> u32 {
@@ -53,6 +69,24 @@ mod windows_app {
                 set_status(SERVICE_STOP_PENDING, 0, 0);
                 if let Some(ref flag) = STOP_FLAG {
                     flag.store(true, Ordering::SeqCst);
+                }
+                if let Some(ref sup) = SUPERVISOR_REF {
+                    let _ = sup.send(SupervisorCmd::Shutdown);
+                }
+                // Unblock synchronous ConnectNamedPipe in run_pipe_server immediately.
+                let _ = std::thread::spawn(|| {
+                    let _ = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(honeyshield_shared::PIPE_NAME);
+                });
+                0
+            }
+            SERVICE_CONTROL_POWEREVENT => {
+                if event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND {
+                    if let Some(ref sup) = SUPERVISOR_REF {
+                        sup.notify_power_resumed();
+                    }
                 }
                 0
             }
@@ -67,7 +101,9 @@ mod windows_app {
             .chain(std::iter::once(0))
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
+        let supervisor = Arc::new(TunnelSupervisor::start());
         STOP_FLAG = Some(stop.clone());
+        SUPERVISOR_REF = Some(supervisor.clone());
 
         STATUS_HANDLE = RegisterServiceCtrlHandlerExW(
             name_w.as_ptr(),
@@ -78,18 +114,22 @@ mod windows_app {
             return;
         }
         set_status(SERVICE_START_PENDING, 0, 0);
-        // Reconcile any orphaned HoneyShield WFP rules from an unclean prior state on boot.
         let _ = cleanup_honeyshield_wfp();
         set_status(
             SERVICE_RUNNING,
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT,
             0,
         );
 
-        let exit_code = match run_pipe_server(stop) {
+        let exit_code = match run_pipe_server(stop, supervisor.clone()) {
             Ok(()) => 0,
-            Err(_) => 1,
+            Err(err) => {
+                let _ = std::fs::create_dir_all(r"C:\ProgramData\HoneyShield");
+                let _ = std::fs::write(r"C:\ProgramData\HoneyShield\service-error.log", &err);
+                1
+            }
         };
+        let _ = supervisor.send(SupervisorCmd::Shutdown);
         let _ = cleanup_honeyshield_wfp();
         set_status(SERVICE_STOPPED, 0, exit_code);
     }
@@ -99,12 +139,12 @@ mod windows_app {
         let cmd = args.get(1).map(String::as_str).unwrap_or("help");
 
         let res: Result<(), String> = match cmd {
-            "install" => {
-                install_service().map(|()| println!("Installed {SERVICE_NAME}."))
+            "install" => install_service().map(|()| println!("Installed {SERVICE_NAME}.")),
+            "ensure-running" => {
+                ensure_service_running().map(|()| println!("{SERVICE_NAME} is running."))
             }
-            "uninstall" => {
-                uninstall_service().map(|()| println!("Uninstalled {SERVICE_NAME} and cleaned WFP state."))
-            }
+            "uninstall" => uninstall_service()
+                .map(|()| println!("Uninstalled {SERVICE_NAME} and cleaned WFP state.")),
             "cleanup-firewall" => cleanup_honeyshield_wfp().map(|r| {
                 println!(
                     "WFP cleanup complete: filters_removed={}, sublayer_removed={}, provider_removed={}",
@@ -113,8 +153,9 @@ mod windows_app {
             }),
             "run" => {
                 if args.iter().any(|a| a == "--console") {
-                    println!("Running HoneyShieldService IPC skeleton in console mode...");
-                    run_pipe_server(Arc::new(AtomicBool::new(false)))
+                    println!("Running HoneyShieldService with WireGuardNT engine in console mode...");
+                    let supervisor = Arc::new(TunnelSupervisor::start());
+                    run_pipe_server(Arc::new(AtomicBool::new(false)), supervisor)
                 } else {
                     unsafe {
                         let mut name_w: Vec<u16> =
@@ -142,7 +183,7 @@ mod windows_app {
             }
             _ => {
                 println!(
-                    "HoneyShieldService (Prompt 2 IPC skeleton)\nUsage:\n  honeyshield-service install\n  honeyshield-service uninstall\n  honeyshield-service cleanup-firewall\n  honeyshield-service run [--console]"
+                    "HoneyShieldService\nUsage:\n  honeyshield-service install\n  honeyshield-service ensure-running\n  honeyshield-service uninstall\n  honeyshield-service cleanup-firewall\n  honeyshield-service run [--console]"
                 );
                 Ok(())
             }

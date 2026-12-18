@@ -3,6 +3,7 @@ target/
 src-tauri/gen/
 *.exe
 *.dll
+!third_party/wireguard-nt/bin/*/wireguard.dll
 *.pdb
 *.msi
 *.msix

@@ -115,4 +115,6 @@ Prebuilt Binaries License
 - **Tauri** (`tauri`, `tauri-build`) — Apache-2.0 OR MIT
 - **React & ReactDOM** — MIT
 - **Lucide React** (`lucide-react`) — ISC License
-- **Rust Ecosystem Crates** (`serde`, `serde_json`, `zeroize`, `windows-sys`, `thiserror`) — Apache-2.0 OR MIT
+- **jsQR** (`jsqr` v1.4.0) — Apache-2.0
+- **x25519-dalek** — BSD-3-Clause
+- **Rust Ecosystem Crates** (`serde`, `serde_json`, `zeroize`, `windows-sys`, `thiserror`, `uuid`, `getrandom`) — Apache-2.0 OR MIT

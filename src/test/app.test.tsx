@@ -1,8 +1,9 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
 import { en } from '../i18n/en';
 import { bn } from '../i18n/bn';
+import { formatConfigError } from '../i18n/errors';
 
 function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
   return Object.entries(obj).flatMap(([k, v]) => {
@@ -16,28 +17,37 @@ function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
   });
 }
 
-describe('i18n parity', () => {
+describe('i18n parity & localized error mapping', () => {
   it('has identical non-empty keys in English and Bangla dictionaries', () => {
     const enKeys = collectKeys(en).sort();
     const bnKeys = collectKeys(bn).sort();
     expect(bnKeys).toEqual(enKeys);
   });
+
+  it('maps ConfigValidationError codes to plain English and Bangla messages', () => {
+    const err = { code: 'all_zero_key' as const, line: 2, message: 'raw' };
+    expect(formatConfigError(err, 'en')).toContain('Line 2:');
+    expect(formatConfigError(err, 'bn')).toContain('লাইন 2:');
+  });
 });
 
-describe('HoneyShield App shell', () => {
+describe('HoneyShield App Prompt 3 UI', () => {
   beforeEach(() => {
     localStorage.clear();
     document.documentElement.removeAttribute('data-theme');
     document.documentElement.removeAttribute('data-reduced-motion');
   });
 
-  it('navigates across all 7 screens and supports keyboard shortcuts', async () => {
+  it('navigates across all 7 screens and keeps Connect disabled when service offline', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.servers) }));
+    const connectBtn = screen.getByRole('button', { name: en.dashboard.connectBtn });
+    expect(connectBtn).toBeDisabled();
+
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }));
     expect(screen.getByRole('heading', { name: en.servers.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.statistics) }));
@@ -61,6 +71,7 @@ describe('HoneyShield App shell', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
+
     fireEvent.click(screen.getByRole('button', { name: 'বাংলা' }));
     expect(screen.getByRole('heading', { name: bn.dashboard.title })).toBeInTheDocument();
     expect(document.documentElement.lang).toBe('bn');
@@ -73,13 +84,26 @@ describe('HoneyShield App shell', () => {
     expect(document.documentElement.getAttribute('data-reduced-motion')).toBe('true');
   });
 
-  it('validates synthetic config with redacted endpoint preview', async () => {
+  it('validates synthetic config and displays plain-language error on bad key in Paste tab', async () => {
     render(<App />);
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.servers) }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }));
+    fireEvent.click(screen.getByRole('tab', { name: en.servers.tabPaste }));
     fireEvent.click(screen.getByRole('button', { name: en.servers.sampleValidBtn }));
 
     await waitFor(() => {
       expect(screen.getByText('[redacted]:51820')).toBeInTheDocument();
+    });
+
+    const textarea = screen.getByLabelText(en.servers.textareaLabel);
+    fireEvent.change(textarea, { target: { value: '[Interface]\nPrivateKey = badkey' } });
+    fireEvent.click(screen.getByRole('button', { name: en.servers.validateOnlyBtn }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Line 2:');
     });
   });
 });

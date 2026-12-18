@@ -1,5 +1,5 @@
 interface StatusPillProps {
-  tone: 'neutral' | 'safe' | 'warn';
+  tone: 'neutral' | 'safe' | 'warn' | 'danger';
   label: string;
 }
 
