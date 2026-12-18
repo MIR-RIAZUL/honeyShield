@@ -6,6 +6,72 @@ export type ConnectionState =
   | 'error';
 
 export type KillSwitchMode = 'off' | 'dynamic' | 'strict_boot';
+export type DnsLeakMode = 'from_config' | 'custom_plain' | 'do_h' | 'do_t';
+export type Ipv6Mode = 'tunnel_or_block' | 'block_all';
+
+export interface ProtectionPolicy {
+  killSwitch: KillSwitchMode;
+  allowLan: boolean;
+  dnsMode: DnsLeakMode;
+  customDns: string[];
+  dohTemplate: string | null;
+  dotHostname: string | null;
+  ipv6Mode: Ipv6Mode;
+}
+
+export interface EmergencyRestoreReport {
+  filtersRemoved: number;
+  sublayerRemoved: boolean;
+  providerRemoved: boolean;
+  tunnelDisconnected: boolean;
+  killSwitchCleared: boolean;
+  bootStartReverted: boolean;
+  dnsFlushed: boolean;
+  note: string;
+}
+
+export type CheckOutcome = 'pass' | 'warn' | 'fail' | 'info';
+
+export interface LeakCheckItem {
+  id: string;
+  status: CheckOutcome;
+  summary: string;
+  detail: string;
+}
+
+export interface MtuProbeResult {
+  reachable: boolean;
+  pathMtu: number | null;
+  maxPayloadBytes: number | null;
+  wireguard1420Ok: boolean;
+  note: string;
+}
+
+export interface LeakDiagnosticsReport {
+  generatedUnix: number;
+  serviceReachable: boolean;
+  publicIpV4: string | null;
+  publicIpV6: string | null;
+  dnsResolversSeen: string[];
+  physicalDnsBlocked: boolean | null;
+  handshakeAgeSecs: number | null;
+  killSwitch: KillSwitchMode;
+  firewallArmed: boolean;
+  activeFilters: number;
+  mtuProbe: MtuProbeResult;
+  checks: LeakCheckItem[];
+  redactedJson: string;
+}
+
+export interface WebRtcCheckResult {
+  supported: boolean;
+  status: CheckOutcome;
+  localCandidatesCount: number;
+  mdnsHidden: boolean;
+  rawIpExposed: boolean;
+  summary: string;
+  detail: string;
+}
 
 export type EngineErrorCode =
   | 'none'
@@ -46,6 +112,14 @@ export interface ServiceStatusSnapshot {
   phaseNote: string;
   errorCode: EngineErrorCode;
   killSwitch: KillSwitchMode;
+  allowLan: boolean;
+  dnsMode: DnsLeakMode;
+  ipv6Mode: Ipv6Mode;
+  firewallArmed: boolean;
+  dnsLeakGuardActive: boolean;
+  ipv6Blocked: boolean;
+  activeTunnelDns: string[];
+  dohStatusNote: string | null;
   activeProfileId: string | null;
   activeProfileName: string | null;
   endpointRedacted: string | null;

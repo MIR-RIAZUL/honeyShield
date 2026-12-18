@@ -15,9 +15,9 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenUser,
-    WinAnonymousSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, RevertToSelf,
+    TokenUser, WinAnonymousSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
@@ -91,6 +91,25 @@ pub fn is_running_as_local_system() -> bool {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
             return false;
         }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return false;
+        }
+        let mut tok_buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            tok_buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            CloseHandle(token);
+            return false;
+        }
+        let user = &*(tok_buf.as_ptr() as *const TOKEN_USER);
         let mut sid_buf = [0u8; 64];
         let mut sid_len = sid_buf.len() as u32;
         let ok_sid = CreateWellKnownSid(
@@ -99,13 +118,9 @@ pub fn is_running_as_local_system() -> bool {
             sid_buf.as_mut_ptr() as *mut c_void,
             &mut sid_len,
         );
-        let mut is_member = 0i32;
-        let res = if ok_sid != 0 {
-            CheckTokenMembership(token, sid_buf.as_mut_ptr() as *mut c_void, &mut is_member) != 0
-                && is_member != 0
-        } else {
-            false
-        };
+        let res = ok_sid != 0
+            && !user.User.Sid.is_null()
+            && EqualSid(user.User.Sid, sid_buf.as_ptr() as *mut c_void) != 0;
         CloseHandle(token);
         res
     }
@@ -208,7 +223,7 @@ pub fn dispatch_request(
             service_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: IPC_PROTOCOL_VERSION,
         },
-        IpcRequest::GetStatus => IpcResponse::Status(supervisor.snapshot()),
+        IpcRequest::GetStatus => IpcResponse::Status(Box::new(supervisor.snapshot())),
         IpcRequest::Connect {
             profile_id,
             profile_name,
@@ -239,13 +254,47 @@ pub fn dispatch_request(
             },
         },
         IpcRequest::SetKillSwitch { mode } => {
-            supervisor.set_kill_switch_mode(mode);
-            IpcResponse::KillSwitchUpdated {
-                mode,
-                applied: false,
-                note: "Recorded kill-switch preference; standalone persistent WFP rules ship in Prompt 4 (dynamic tunnel isolation is active during full-tunnel connections).".to_string(),
+            let mut pol = supervisor.current_policy();
+            pol.kill_switch = mode;
+            match supervisor.apply_policy(pol) {
+                Ok(updated) => IpcResponse::KillSwitchUpdated {
+                    mode: updated.kill_switch,
+                    applied: true,
+                    note: match updated.kill_switch {
+                        honeyshield_shared::KillSwitchMode::Off => {
+                            "Kill switch disabled; non-tunnel block rules removed.".to_string()
+                        }
+                        honeyshield_shared::KillSwitchMode::Dynamic => {
+                            "Dynamic fail-closed WFP kill switch armed (service-lifetime).".to_string()
+                        }
+                        honeyshield_shared::KillSwitchMode::StrictBoot => {
+                            "Strict boot-time persistent WFP kill switch armed (survives reboot before UI starts).".to_string()
+                        }
+                    },
+                },
+                Err(e) => IpcResponse::Error {
+                    code: IpcErrorCode::ServiceError,
+                    message: e,
+                },
             }
         }
+        IpcRequest::GetProtectionPolicy => {
+            IpcResponse::ProtectionPolicy(supervisor.current_policy())
+        }
+        IpcRequest::SetProtectionPolicy { policy } => match supervisor.apply_policy(policy) {
+            Ok(updated) => IpcResponse::ProtectionPolicy(updated),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
+        IpcRequest::EmergencyRestore => match supervisor.emergency_restore() {
+            Ok(report) => IpcResponse::EmergencyRestore(report),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
         IpcRequest::Diagnostics => {
             let (wfp_reachable, active_honeyshield_filters) = inspect_wfp_state();
             let wireguard_dll_present = std::env::current_exe()

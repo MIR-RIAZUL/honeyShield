@@ -80,6 +80,7 @@ pub type LoggerCallback =
 
 type CreateAdapterFn =
     unsafe extern "system" fn(*const u16, *const u16, *const GUID) -> WireGuardAdapterHandle;
+type OpenAdapterFn = unsafe extern "system" fn(*const u16) -> WireGuardAdapterHandle;
 type CloseAdapterFn = unsafe extern "system" fn(WireGuardAdapterHandle);
 type GetAdapterLuidFn = unsafe extern "system" fn(WireGuardAdapterHandle, *mut NET_LUID_LH);
 type GetRunningDriverVersionFn = unsafe extern "system" fn() -> u32;
@@ -175,6 +176,7 @@ pub unsafe extern "system" fn driver_logger_callback(
 pub struct WireGuardNt {
     module: HMODULE,
     pub create_adapter: CreateAdapterFn,
+    pub open_adapter: Option<OpenAdapterFn>,
     pub close_adapter: CloseAdapterFn,
     pub get_adapter_luid: GetAdapterLuidFn,
     pub get_running_driver_version: GetRunningDriverVersionFn,
@@ -217,9 +219,13 @@ impl WireGuardNt {
             }};
         }
 
+        let open_adapter = GetProcAddress(module, c"WireGuardOpenAdapter".as_ptr().cast::<u8>())
+            .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, OpenAdapterFn>(p));
+
         Ok(Self {
             module,
             create_adapter: resolve!("WireGuardCreateAdapter", CreateAdapterFn),
+            open_adapter,
             close_adapter: resolve!("WireGuardCloseAdapter", CloseAdapterFn),
             get_adapter_luid: resolve!("WireGuardGetAdapterLUID", GetAdapterLuidFn),
             get_running_driver_version: resolve!(

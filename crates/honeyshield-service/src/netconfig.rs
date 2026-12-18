@@ -4,21 +4,38 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use honeyshield_core::CidrPrefix;
+use honeyshield_shared::{DnsLeakMode, ProtectionPolicy};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FreeLibrary, ERROR_OBJECT_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-    CreateUnicastIpAddressEntry, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
+    CreateUnicastIpAddressEntry, GetIfEntry2, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
-    NotifyIpInterfaceChange, SetIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    NotifyIpInterfaceChange, SetIpInterfaceEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::NetworkManagement::Ndis::{
+    IfOperStatusUp, MediaConnectStateConnected, NET_LUID_LH,
+};
 use windows_sys::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
+// Verified directly in Windows SDK 10.0.26100.0 netioapi.h (lines 3169-3350):
+const DNS_INTERFACE_SETTINGS_VERSION1: u32 = 1;
+const DNS_INTERFACE_SETTINGS_VERSION3: u32 = 3;
+const DNS_SETTING_IPV6: u64 = 0x0001;
+const DNS_SETTING_NAMESERVER: u64 = 0x0002;
+const DNS_SETTING_SEARCHLIST: u64 = 0x0004;
+const DNS_SETTING_DOH: u64 = 0x1000;
+const DNS_SETTING_DOT: u64 = 0x10000;
+const DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO: u64 = 0x0001;
+const DNS_DOH_SERVER_SETTINGS_ENABLE: u64 = 0x0002;
+const DNS_DOT_SERVER_SETTINGS_ENABLE: u64 = 0x0001;
+const DNS_SERVER_PROPERTY_DOH: u32 = 1;
+const DNS_SERVER_PROPERTY_DOT: u32 = 2;
+
 #[repr(C)]
-struct DnsInterfaceSettings {
+struct DnsInterfaceSettingsV1 {
     version: u32,
     flags: u64,
     domain: *mut u16,
@@ -31,14 +48,56 @@ struct DnsInterfaceSettings {
     profile_name_server: *mut u16,
 }
 
-const DNS_INTERFACE_SETTINGS_VERSION1: u32 = 1;
-// Verified directly in Windows SDK netioapi.h (lines 3175-3177):
-const DNS_SETTING_IPV6: u64 = 0x0001;
-const DNS_SETTING_NAMESERVER: u64 = 0x0002;
-const DNS_SETTING_SEARCHLIST: u64 = 0x0004;
+#[repr(C)]
+struct DnsDohServerSettings {
+    template: *mut u16,
+    flags: u64,
+}
+
+#[repr(C)]
+struct DnsDotServerSettings {
+    hostname: *mut u16,
+    flags: u64,
+    port: u16,
+}
+
+#[repr(C)]
+union DnsServerPropertyUnion {
+    doh_settings: *mut DnsDohServerSettings,
+    dot_settings: *mut DnsDotServerSettings,
+}
+
+#[repr(C)]
+struct DnsServerProperty {
+    version: u32,
+    server_index: u32,
+    prop_type: u32,
+    property: DnsServerPropertyUnion,
+}
+
+#[repr(C)]
+struct DnsInterfaceSettingsV3 {
+    version: u32,
+    flags: u64,
+    domain: *mut u16,
+    name_server: *mut u16,
+    search_list: *mut u16,
+    registration_enabled: u32,
+    register_adapter_name: u32,
+    enable_llmnr: u32,
+    query_adapter_name: u32,
+    profile_name_server: *mut u16,
+    disable_unconstrained_queries: u32,
+    supplemental_search_list: *mut u16,
+    c_server_properties: u32,
+    server_properties: *mut DnsServerProperty,
+    c_profile_server_properties: u32,
+    profile_server_properties: *mut DnsServerProperty,
+}
 
 type SetInterfaceDnsSettingsFn =
-    unsafe extern "system" fn(interface: GUID, settings: *const DnsInterfaceSettings) -> u32;
+    unsafe extern "system" fn(interface: GUID, settings: *const std::ffi::c_void) -> u32;
+type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
 
 pub unsafe fn configure_interface_addresses(
     luid: NET_LUID_LH,
@@ -157,9 +216,196 @@ pub unsafe fn add_route(luid: NET_LUID_LH, prefix: CidrPrefix) -> Result<(), Str
     Ok(())
 }
 
-pub unsafe fn set_interface_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> Result<(), String> {
+/// Checks if the interface LUID still exists and has operational + connected media status.
+pub fn is_interface_up_and_present(luid: NET_LUID_LH) -> bool {
+    unsafe {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceLuid = luid;
+        if GetIfEntry2(&mut row) != 0 {
+            return false;
+        }
+        row.OperStatus == IfOperStatusUp && row.MediaConnectState == MediaConnectStateConnected
+    }
+}
+
+/// Flushes Windows local DNS resolver cache (`DnsFlushResolverCache` in `dnsapi.dll`).
+pub fn flush_dns_cache() -> bool {
+    unsafe {
+        let dll_w: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(dll_w.as_ptr());
+        if hmod.is_null() {
+            return false;
+        }
+        let ok =
+            if let Some(p) = GetProcAddress(hmod, c"DnsFlushResolverCache".as_ptr().cast::<u8>()) {
+                let f: DnsFlushResolverCacheFn = std::mem::transmute(p);
+                f() != 0
+            } else {
+                false
+            };
+        FreeLibrary(hmod);
+        ok
+    }
+}
+
+unsafe fn apply_family_dns_v1(
+    func: SetInterfaceDnsSettingsFn,
+    if_guid: GUID,
+    ns_w: &mut [u16],
+    sl_w: &mut [u16],
+    v6_bit: u64,
+) -> u32 {
+    let v1 = DnsInterfaceSettingsV1 {
+        version: DNS_INTERFACE_SETTINGS_VERSION1,
+        flags: v6_bit | DNS_SETTING_NAMESERVER | DNS_SETTING_SEARCHLIST,
+        domain: std::ptr::null_mut(),
+        name_server: ns_w.as_mut_ptr(),
+        search_list: sl_w.as_mut_ptr(),
+        registration_enabled: 0,
+        register_adapter_name: 0,
+        enable_llmnr: 0,
+        query_adapter_name: 0,
+        profile_name_server: std::ptr::null_mut(),
+    };
+    func(if_guid, (&raw const v1).cast())
+}
+
+unsafe fn apply_family_dns(
+    func: SetInterfaceDnsSettingsFn,
+    if_guid: GUID,
+    ips: &[String],
+    is_v6: bool,
+    policy: &ProtectionPolicy,
+) -> Result<Option<String>, u32> {
+    let mut ns_w: Vec<u16> = format!("{}\0", ips.join(",")).encode_utf16().collect();
+    let mut sl_w: Vec<u16> = vec![0u16];
+    let v6_bit = if is_v6 { DNS_SETTING_IPV6 } else { 0 };
+
+    // Plain DNS modes use VERSION1 directly so unconstrained lookups on the tunnel adapter
+    // resolve immediately while WFP weight-13 blocks non-tunnel port 53/853 on physical NICs.
+    if !matches!(policy.dns_mode, DnsLeakMode::DoH | DnsLeakMode::DoT) {
+        let r1 = apply_family_dns_v1(func, if_guid, &mut ns_w, &mut sl_w, v6_bit);
+        return if r1 == 0 { Ok(None) } else { Err(r1) };
+    }
+
+    // Encrypted DNS modes try VERSION3 with DoH/DoT properties (never setting
+    // DNS_SETTING_DISABLE_UNCONSTRAINED_QUERIES on the tunnel adapter itself, which would
+    // block normal host lookups through the tunnel when Domain/SearchList is empty).
+    let mut tpl_w: Option<Vec<u16>> = policy
+        .doh_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}\0").encode_utf16().collect());
+    let mut dot_w: Option<Vec<u16>> = policy
+        .dot_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}\0").encode_utf16().collect());
+
+    let mut doh_cfg = DnsDohServerSettings {
+        template: tpl_w
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+        flags: if tpl_w.is_some() {
+            DNS_DOH_SERVER_SETTINGS_ENABLE
+        } else {
+            DNS_DOH_SERVER_SETTINGS_ENABLE_AUTO
+        },
+    };
+    let mut dot_cfg = DnsDotServerSettings {
+        hostname: dot_w
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+        flags: DNS_DOT_SERVER_SETTINGS_ENABLE,
+        port: 853,
+    };
+
+    let mut prop = if policy.dns_mode == DnsLeakMode::DoH {
+        Some(DnsServerProperty {
+            version: 1,
+            server_index: 0,
+            prop_type: DNS_SERVER_PROPERTY_DOH,
+            property: DnsServerPropertyUnion {
+                doh_settings: &mut doh_cfg,
+            },
+        })
+    } else if policy.dns_mode == DnsLeakMode::DoT && dot_w.is_some() {
+        Some(DnsServerProperty {
+            version: 1,
+            server_index: 0,
+            prop_type: DNS_SERVER_PROPERTY_DOT,
+            property: DnsServerPropertyUnion {
+                dot_settings: &mut dot_cfg,
+            },
+        })
+    } else {
+        None
+    };
+
+    let extra_enc_flag = match policy.dns_mode {
+        DnsLeakMode::DoH => DNS_SETTING_DOH,
+        DnsLeakMode::DoT if prop.is_some() => DNS_SETTING_DOT,
+        _ => 0,
+    };
+
+    let v3 = DnsInterfaceSettingsV3 {
+        version: DNS_INTERFACE_SETTINGS_VERSION3,
+        flags: v6_bit | DNS_SETTING_NAMESERVER | DNS_SETTING_SEARCHLIST | extra_enc_flag,
+        domain: std::ptr::null_mut(),
+        name_server: ns_w.as_mut_ptr(),
+        search_list: sl_w.as_mut_ptr(),
+        registration_enabled: 0,
+        register_adapter_name: 0,
+        enable_llmnr: 0,
+        query_adapter_name: 0,
+        profile_name_server: std::ptr::null_mut(),
+        disable_unconstrained_queries: 0,
+        supplemental_search_list: std::ptr::null_mut(),
+        c_server_properties: if prop.is_some() { 1 } else { 0 },
+        server_properties: prop
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |p| p as *mut DnsServerProperty),
+        c_profile_server_properties: 0,
+        profile_server_properties: std::ptr::null_mut(),
+    };
+
+    let r3 = func(if_guid, (&raw const v3).cast());
+    if r3 == 0 {
+        let note = match policy.dns_mode {
+            DnsLeakMode::DoH => {
+                Some("Windows 11 per-interface DoH configured on tunnel resolver.".to_string())
+            }
+            DnsLeakMode::DoT if prop.is_some() => {
+                Some("Windows DoT flag applied on tunnel resolver.".to_string())
+            }
+            _ => None,
+        };
+        return Ok(note);
+    }
+
+    let r1 = apply_family_dns_v1(func, if_guid, &mut ns_w, &mut sl_w, v6_bit);
+    if r1 != 0 {
+        return Err(r1);
+    }
+
+    let note = match policy.dns_mode {
+        DnsLeakMode::DoH | DnsLeakMode::DoT => Some(format!(
+            "Native OS encrypted DNS flag returned Win32 {r3}; DNS queries remain encrypted inside the WireGuard tunnel to the configured resolver."
+        )),
+        _ => None,
+    };
+    Ok(note)
+}
+
+pub unsafe fn set_interface_dns_with_policy(
+    luid: NET_LUID_LH,
+    servers: &[IpAddr],
+    policy: &ProtectionPolicy,
+) -> Result<Option<String>, String> {
     if servers.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut if_guid: GUID = std::mem::zeroed();
     let err = ConvertInterfaceLuidToGuid(&luid, &mut if_guid);
@@ -179,30 +425,19 @@ pub unsafe fn set_interface_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> Result
     };
     let func: SetInterfaceDnsSettingsFn = std::mem::transmute(p);
 
+    let mut enc_note = None;
     let v4_list: Vec<String> = servers
         .iter()
         .filter(|ip| ip.is_ipv4())
         .map(ToString::to_string)
         .collect();
     if !v4_list.is_empty() {
-        let mut ns_w: Vec<u16> = format!("{}\0", v4_list.join(",")).encode_utf16().collect();
-        let mut sl_w: Vec<u16> = vec![0u16];
-        let settings = DnsInterfaceSettings {
-            version: DNS_INTERFACE_SETTINGS_VERSION1,
-            flags: DNS_SETTING_NAMESERVER | DNS_SETTING_SEARCHLIST,
-            domain: std::ptr::null_mut(),
-            name_server: ns_w.as_mut_ptr(),
-            search_list: sl_w.as_mut_ptr(),
-            registration_enabled: 0,
-            register_adapter_name: 0,
-            enable_llmnr: 0,
-            query_adapter_name: 0,
-            profile_name_server: std::ptr::null_mut(),
-        };
-        let r = func(if_guid, &settings);
-        if r != 0 {
-            FreeLibrary(hmod);
-            return Err(format!("SetInterfaceDnsSettings(IPv4) failed: Win32 {r}"));
+        match apply_family_dns(func, if_guid, &v4_list, false, policy) {
+            Ok(note) => enc_note = note,
+            Err(r) => {
+                FreeLibrary(hmod);
+                return Err(format!("SetInterfaceDnsSettings(IPv4) failed: Win32 {r}"));
+            }
         }
     }
 
@@ -212,25 +447,12 @@ pub unsafe fn set_interface_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> Result
         .map(ToString::to_string)
         .collect();
     if !v6_list.is_empty() {
-        let mut ns_w: Vec<u16> = format!("{}\0", v6_list.join(",")).encode_utf16().collect();
-        let mut sl_w: Vec<u16> = vec![0u16];
-        let settings = DnsInterfaceSettings {
-            version: DNS_INTERFACE_SETTINGS_VERSION1,
-            flags: DNS_SETTING_IPV6 | DNS_SETTING_NAMESERVER | DNS_SETTING_SEARCHLIST,
-            domain: std::ptr::null_mut(),
-            name_server: ns_w.as_mut_ptr(),
-            search_list: sl_w.as_mut_ptr(),
-            registration_enabled: 0,
-            register_adapter_name: 0,
-            enable_llmnr: 0,
-            query_adapter_name: 0,
-            profile_name_server: std::ptr::null_mut(),
-        };
-        let _ = func(if_guid, &settings);
+        let _ = apply_family_dns(func, if_guid, &v6_list, true, policy);
     }
 
     FreeLibrary(hmod);
-    Ok(())
+    let _ = flush_dns_cache();
+    Ok(enc_note)
 }
 
 pub struct InterfaceChangeWatcher {

@@ -106,4 +106,29 @@ describe('HoneyShield App Prompt 3 UI', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Line 2:');
     });
   });
+
+  it('renders Prompt 4 Protection controls, Emergency Restore, and Diagnostics leak check suite', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.protection) }));
+    expect(screen.getByRole('button', { name: en.protection.modeStrict })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.protection.emergencyBtn })).toBeInTheDocument();
+    expect(screen.getByText(en.protection.webrtcBody)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: en.protection.dnsModeDoH }));
+    expect(screen.getByLabelText(en.protection.dnsModeDoH)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: en.protection.modeStrict }));
+    expect(screen.getByRole('button', { name: en.protection.modeStrict })).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.diagnostics) }));
+    const leakBtn = screen.getByRole('button', { name: en.diagnostics.runLeakBtn });
+    fireEvent.click(leakBtn);
+    await waitFor(() => {
+      expect(screen.getByText(en.diagnostics.checkWebRtc)).toBeInTheDocument();
+    });
+  });
 });

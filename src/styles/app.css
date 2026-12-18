@@ -339,6 +339,17 @@ body {
   border-color: var(--accent-hover);
 }
 
+.btn-danger {
+  background: var(--status-danger-soft);
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--status-danger);
+  color: #ffffff;
+}
+
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;

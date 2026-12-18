@@ -3,12 +3,13 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteById0,
     FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmProviderDeleteByKey0,
-    FwpmSubLayerDeleteByKey0, FWPM_FILTER0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_SESSION0,
+    FwpmSubLayerDeleteByKey0, FWPM_FILTER0, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
 };
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
-const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
+pub const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
+pub const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
+pub const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
 
 /// Deterministic WFP Provider key owned exclusively by HoneyShield VPN.
 pub const HONEYSHIELD_WFP_PROVIDER_GUID: GUID = GUID {
@@ -34,14 +35,19 @@ pub struct WfpCleanupReport {
     pub provider_removed: bool,
 }
 
-fn to_wstr(s: &str) -> Vec<u16> {
+pub fn to_wstr(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-unsafe fn open_wfp_engine() -> Result<HANDLE, u32> {
-    let mut name = to_wstr("HoneyShieldServiceWfpCheck");
+/// Opens a Base Filtering Engine (BFE) session handle (`dynamic = true` auto-cleans on close/crash).
+pub unsafe fn open_wfp_engine_raw(session_name: &str, dynamic: bool) -> Result<HANDLE, u32> {
+    let mut name = to_wstr(session_name);
     let mut session: FWPM_SESSION0 = std::mem::zeroed();
     session.displayData.name = name.as_mut_ptr();
+    if dynamic {
+        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+    }
+    session.txnWaitTimeoutInMSec = windows_sys::Win32::System::Threading::INFINITE;
     let mut handle: HANDLE = std::ptr::null_mut();
     let err = FwpmEngineOpen0(
         std::ptr::null(),
@@ -56,86 +62,79 @@ unsafe fn open_wfp_engine() -> Result<HANDLE, u32> {
     Ok(handle)
 }
 
-/// Checks whether the local Base Filtering Engine is reachable and counts any
-/// lingering HoneyShield WFP filters (read-only).
+#[inline]
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// Enumerates filter IDs belonging to HoneyShield's WFP provider (`persistent_only = true` filters
+/// strictly to `FWPM_FILTER_FLAG_PERSISTENT` standby rules so dynamic tunnel permits stay untouched).
+pub unsafe fn enumerate_honeyshield_filter_ids(engine: HANDLE, persistent_only: bool) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut enum_handle: HANDLE = std::ptr::null_mut();
+
+    // Pass NULL template to enumerate all layers/actions reliably (zeroed actionMask=0 matches nothing),
+    // then filter strictly by HoneyShield's provider GUID in memory.
+    if FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut enum_handle) != 0 {
+        return ids;
+    }
+
+    loop {
+        let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+        let mut num_returned: u32 = 0;
+        let e = FwpmFilterEnum0(engine, enum_handle, 128, &mut entries, &mut num_returned);
+        if e != 0 || num_returned == 0 || entries.is_null() {
+            break;
+        }
+        let slice = std::slice::from_raw_parts(entries, num_returned as usize);
+        for &ptr in slice {
+            if ptr.is_null() || (*ptr).providerKey.is_null() {
+                continue;
+            }
+            if !guid_eq(&*(*ptr).providerKey, &HONEYSHIELD_WFP_PROVIDER_GUID) {
+                continue;
+            }
+            if !persistent_only || ((*ptr).flags & 1) != 0 {
+                ids.push((*ptr).filterId);
+            }
+        }
+        FwpmFreeMemory0(&mut entries as *mut *mut *mut FWPM_FILTER0 as *mut *mut std::ffi::c_void);
+        if num_returned < 128 {
+            break;
+        }
+    }
+
+    FwpmFilterDestroyEnumHandle0(engine, enum_handle);
+    ids
+}
+
+/// Checks whether the local Base Filtering Engine is reachable and counts all active
+/// HoneyShield WFP filters (both dynamic and persistent) under HoneyShield's provider.
 pub fn inspect_wfp_state() -> (bool, u32) {
     unsafe {
-        let Ok(engine) = open_wfp_engine() else {
+        let Ok(engine) = open_wfp_engine_raw("HoneyShieldServiceWfpCheck", false) else {
             return (false, 0);
         };
-        let mut enum_handle: HANDLE = std::ptr::null_mut();
-        let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = std::mem::zeroed();
-        template.providerKey = &HONEYSHIELD_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
-        let err = FwpmFilterCreateEnumHandle0(engine, &template, &mut enum_handle);
-        if err != 0 {
-            FwpmEngineClose0(engine);
-            return (true, 0);
-        }
-        let mut count = 0u32;
-        loop {
-            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
-            let mut num_returned: u32 = 0;
-            let e = FwpmFilterEnum0(engine, enum_handle, 64, &mut entries, &mut num_returned);
-            if e != 0 || num_returned == 0 || entries.is_null() {
-                break;
-            }
-            count = count.saturating_add(num_returned);
-            FwpmFreeMemory0(
-                &mut entries as *mut *mut *mut FWPM_FILTER0 as *mut *mut std::ffi::c_void,
-            );
-            if num_returned < 64 {
-                break;
-            }
-        }
-        FwpmFilterDestroyEnumHandle0(engine, enum_handle);
+        let count = enumerate_honeyshield_filter_ids(engine, false).len() as u32;
         FwpmEngineClose0(engine);
         (true, count)
     }
 }
 
 /// Removes all HoneyShield WFP filters, sublayer, and provider so internet
-/// connectivity is always restored cleanly on uninstall or recovery.
+/// connectivity is always restored cleanly on uninstall or emergency restore.
 pub fn cleanup_honeyshield_wfp() -> Result<WfpCleanupReport, String> {
     unsafe {
-        let engine = open_wfp_engine()
+        let engine = open_wfp_engine_raw("HoneyShieldServiceWfpCleanup", false)
             .map_err(|e| format!("FwpmEngineOpen0 failed during WFP cleanup: 0x{e:08X}"))?;
         let mut report = WfpCleanupReport {
             wfp_reachable: true,
             ..Default::default()
         };
 
-        let mut enum_handle: HANDLE = std::ptr::null_mut();
-        let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = std::mem::zeroed();
-        template.providerKey = &HONEYSHIELD_WFP_PROVIDER_GUID as *const GUID as *mut GUID;
-
-        if FwpmFilterCreateEnumHandle0(engine, &template, &mut enum_handle) == 0 {
-            let mut ids = Vec::new();
-            loop {
-                let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
-                let mut num_returned: u32 = 0;
-                let e = FwpmFilterEnum0(engine, enum_handle, 64, &mut entries, &mut num_returned);
-                if e != 0 || num_returned == 0 || entries.is_null() {
-                    break;
-                }
-                let slice = std::slice::from_raw_parts(entries, num_returned as usize);
-                for &ptr in slice {
-                    if !ptr.is_null() {
-                        ids.push((*ptr).filterId);
-                    }
-                }
-                FwpmFreeMemory0(
-                    &mut entries as *mut *mut *mut FWPM_FILTER0 as *mut *mut std::ffi::c_void,
-                );
-                if num_returned < 64 {
-                    break;
-                }
-            }
-            FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-
-            for id in ids {
-                if FwpmFilterDeleteById0(engine, id) == 0 {
-                    report.filters_removed += 1;
-                }
+        for id in enumerate_honeyshield_filter_ids(engine, false) {
+            if FwpmFilterDeleteById0(engine, id) == 0 {
+                report.filters_removed += 1;
             }
         }
 

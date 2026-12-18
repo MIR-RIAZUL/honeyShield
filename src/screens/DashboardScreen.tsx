@@ -1,6 +1,7 @@
 import {
   Activity,
   Globe,
+  LifeBuoy,
   Power,
   RefreshCw,
   ShieldAlert,
@@ -15,6 +16,7 @@ import {
   formatSpeed,
   formatTimeAgo,
 } from '../lib/formatters';
+import { isTauriRuntime } from '../lib/tauriBridge';
 import type {
   ProfileMetadata,
   PublicIpResult,
@@ -47,6 +49,7 @@ interface DashboardScreenProps {
   ipError: string | null;
   onCheckPublicIp: () => void;
   onGoToServers: () => void;
+  onEmergencyRestore: () => void;
 }
 
 export function DashboardScreen({
@@ -72,6 +75,7 @@ export function DashboardScreen({
   ipError,
   onCheckPublicIp,
   onGoToServers,
+  onEmergencyRestore,
 }: DashboardScreenProps) {
   const t = getDictionary(locale);
   const reachable = probe?.serviceReachable ?? false;
@@ -209,6 +213,32 @@ export function DashboardScreen({
             <RefreshCw size={15} aria-hidden="true" />
             <span>{probing ? t.common.checking : t.common.refresh}</span>
           </button>
+
+          {isTauriRuntime() && (st?.firewallArmed || st?.killSwitch !== 'off' || state === 'error') && (
+            <button type="button" className="btn btn-danger" onClick={onEmergencyRestore}>
+              <LifeBuoy size={15} aria-hidden="true" />
+              <span>{t.dashboard.emergencyBtn}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="btn-row" aria-label="Active leak guards">
+          <StatusPill
+            tone={st?.killSwitch && st.killSwitch !== 'off' ? 'safe' : 'neutral'}
+            label={`${t.dashboard.protectionStripKillSwitch}: ${st?.killSwitch ?? 'off'}`}
+          />
+          <StatusPill
+            tone={st?.firewallArmed ? 'safe' : 'neutral'}
+            label={`${t.dashboard.protectionStripFirewall}: ${st?.firewallArmed ? t.common.yes : t.common.no}`}
+          />
+          <StatusPill
+            tone={st?.dnsLeakGuardActive ? 'safe' : 'neutral'}
+            label={`${t.dashboard.protectionStripDns}: ${st?.dnsLeakGuardActive ? t.common.yes : t.common.no}`}
+          />
+          <StatusPill
+            tone={st?.ipv6Blocked ? 'safe' : 'neutral'}
+            label={`${t.dashboard.protectionStripIpv6}: ${st?.ipv6Blocked ? 'Blocked' : st?.ipv6Mode ?? 'tunnel_or_block'}`}
+          />
         </div>
 
         {actionError && (

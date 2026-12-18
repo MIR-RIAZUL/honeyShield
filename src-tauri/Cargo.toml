@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 description = "HoneyShield VPN desktop UI (Tauri 2)"
 
+[features]
+# Enables embedded ../dist assets for standalone release/Store builds (`tauri build` / `--features custom-protocol`).
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

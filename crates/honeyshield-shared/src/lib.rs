@@ -7,7 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const PIPE_NAME: &str = r"\\.\pipe\HoneyShieldService";
 
 /// Protocol version for UI/service compatibility checks.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum allowed length-prefixed IPC frame payload (64 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
@@ -64,6 +64,63 @@ pub enum KillSwitchMode {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DnsLeakMode {
+    #[default]
+    FromConfig,
+    CustomPlain,
+    DoH,
+    DoT,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ipv6Mode {
+    #[default]
+    TunnelOrBlock,
+    BlockAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProtectionPolicy {
+    pub kill_switch: KillSwitchMode,
+    pub allow_lan: bool,
+    pub dns_mode: DnsLeakMode,
+    pub custom_dns: Vec<String>,
+    pub doh_template: Option<String>,
+    pub dot_hostname: Option<String>,
+    pub ipv6_mode: Ipv6Mode,
+}
+
+impl Default for ProtectionPolicy {
+    fn default() -> Self {
+        Self {
+            kill_switch: KillSwitchMode::Off,
+            allow_lan: false,
+            dns_mode: DnsLeakMode::FromConfig,
+            custom_dns: Vec::new(),
+            doh_template: None,
+            dot_hostname: None,
+            ipv6_mode: Ipv6Mode::TunnelOrBlock,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmergencyRestoreReport {
+    pub filters_removed: u32,
+    pub sublayer_removed: bool,
+    pub provider_removed: bool,
+    pub tunnel_disconnected: bool,
+    pub kill_switch_cleared: bool,
+    pub boot_start_reverted: bool,
+    pub dns_flushed: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineErrorCode {
     #[default]
     None,
@@ -97,6 +154,11 @@ pub enum IpcRequest {
     SetKillSwitch {
         mode: KillSwitchMode,
     },
+    GetProtectionPolicy,
+    SetProtectionPolicy {
+        policy: ProtectionPolicy,
+    },
+    EmergencyRestore,
     Diagnostics,
     GetLogs,
 }
@@ -119,6 +181,14 @@ pub struct ServiceStatusSnapshot {
     pub phase_note: String,
     pub error_code: EngineErrorCode,
     pub kill_switch: KillSwitchMode,
+    pub allow_lan: bool,
+    pub dns_mode: DnsLeakMode,
+    pub ipv6_mode: Ipv6Mode,
+    pub firewall_armed: bool,
+    pub dns_leak_guard_active: bool,
+    pub ipv6_blocked: bool,
+    pub active_tunnel_dns: Vec<String>,
+    pub doh_status_note: Option<String>,
     pub active_profile_id: Option<String>,
     pub active_profile_name: Option<String>,
     pub endpoint_redacted: Option<String>,
@@ -145,6 +215,14 @@ impl Default for ServiceStatusSnapshot {
             phase_note: String::new(),
             error_code: EngineErrorCode::None,
             kill_switch: KillSwitchMode::Off,
+            allow_lan: false,
+            dns_mode: DnsLeakMode::FromConfig,
+            ipv6_mode: Ipv6Mode::TunnelOrBlock,
+            firewall_armed: false,
+            dns_leak_guard_active: false,
+            ipv6_blocked: false,
+            active_tunnel_dns: Vec::new(),
+            doh_status_note: None,
             active_profile_id: None,
             active_profile_name: None,
             endpoint_redacted: None,
@@ -198,12 +276,14 @@ pub enum IpcResponse {
         service_version: String,
         protocol_version: u32,
     },
-    Status(ServiceStatusSnapshot),
+    Status(Box<ServiceStatusSnapshot>),
     KillSwitchUpdated {
         mode: KillSwitchMode,
         applied: bool,
         note: String,
     },
+    ProtectionPolicy(ProtectionPolicy),
+    EmergencyRestore(EmergencyRestoreReport),
     Diagnostics(DiagnosticsSnapshot),
     Logs(Vec<ServiceLogEntry>),
     Ack {
@@ -243,6 +323,8 @@ pub enum IpcValidationError {
     FrameTooLarge,
     #[error("invalid IPC frame encoding: {0}")]
     MalformedFrame(String),
+    #[error("invalid protection policy: {0}")]
+    InvalidPolicy(String),
 }
 
 pub fn validate_profile_name(name: &str) -> Result<(), IpcValidationError> {
@@ -281,19 +363,74 @@ pub fn validate_profile_id(id: &str) -> Result<(), IpcValidationError> {
     Ok(())
 }
 
-pub fn validate_request(req: &IpcRequest) -> Result<(), IpcValidationError> {
-    if let IpcRequest::Connect {
-        profile_id,
-        profile_name,
-        config_text,
-    } = req
-    {
-        validate_profile_id(profile_id)?;
-        validate_profile_name(profile_name)?;
-        let len = config_text.as_str().trim().len();
-        if len == 0 || len > MAX_CONFIG_TEXT_BYTES {
-            return Err(IpcValidationError::InvalidConfigSize);
+pub fn validate_protection_policy(policy: &ProtectionPolicy) -> Result<(), IpcValidationError> {
+    if policy.custom_dns.len() > 4 {
+        return Err(IpcValidationError::InvalidPolicy(
+            "at most 4 custom DNS servers are allowed".into(),
+        ));
+    }
+    for raw in &policy.custom_dns {
+        let trimmed = raw.trim();
+        if trimmed.parse::<std::net::IpAddr>().is_err() {
+            return Err(IpcValidationError::InvalidPolicy(format!(
+                "invalid DNS IP address '{trimmed}'"
+            )));
         }
+    }
+    if matches!(
+        policy.dns_mode,
+        DnsLeakMode::CustomPlain | DnsLeakMode::DoH | DnsLeakMode::DoT
+    ) && policy.custom_dns.is_empty()
+    {
+        return Err(IpcValidationError::InvalidPolicy(
+            "specify at least one resolver IP when using Custom DNS, DoH, or DoT".into(),
+        ));
+    }
+    if let Some(ref tpl) = policy.doh_template {
+        let t = tpl.trim();
+        if t.len() > 160 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(IpcValidationError::InvalidPolicy(
+                "invalid DoH template URL format".into(),
+            ));
+        }
+        if !t.is_empty() && !t.starts_with("https://") {
+            return Err(IpcValidationError::InvalidPolicy(
+                "DoH template must begin with https://".into(),
+            ));
+        }
+    }
+    if let Some(ref host) = policy.dot_hostname {
+        let h = host.trim();
+        if h.len() > 128
+            || h.chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+        {
+            return Err(IpcValidationError::InvalidPolicy(
+                "invalid DoT hostname".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_request(req: &IpcRequest) -> Result<(), IpcValidationError> {
+    match req {
+        IpcRequest::Connect {
+            profile_id,
+            profile_name,
+            config_text,
+        } => {
+            validate_profile_id(profile_id)?;
+            validate_profile_name(profile_name)?;
+            let len = config_text.as_str().trim().len();
+            if len == 0 || len > MAX_CONFIG_TEXT_BYTES {
+                return Err(IpcValidationError::InvalidConfigSize);
+            }
+        }
+        IpcRequest::SetProtectionPolicy { policy } => {
+            validate_protection_policy(policy)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -383,5 +520,30 @@ mod tests {
         assert!(validate_profile_id("../bad").is_err());
         assert!(validate_profile_name("Work Office 01").is_ok());
         assert!(validate_profile_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+    }
+
+    #[test]
+    fn validates_protection_policy_bounds() {
+        let mut p = ProtectionPolicy {
+            kill_switch: KillSwitchMode::StrictBoot,
+            allow_lan: true,
+            dns_mode: DnsLeakMode::DoH,
+            custom_dns: vec!["9.9.9.9".into()],
+            doh_template: Some("https://dns.quad9.net/dns-query".into()),
+            dot_hostname: None,
+            ipv6_mode: Ipv6Mode::BlockAll,
+        };
+        assert!(validate_protection_policy(&p).is_ok());
+
+        p.custom_dns = vec!["not-an-ip".into()];
+        assert!(validate_protection_policy(&p).is_err());
+
+        p.custom_dns = vec!["9.9.9.9".into()];
+        p.doh_template = Some("http://insecure.example/dns-query".into());
+        assert!(validate_protection_policy(&p).is_err());
+
+        p.doh_template = Some("https://dns.quad9.net/dns-query".into());
+        p.custom_dns.clear();
+        assert!(validate_protection_policy(&p).is_err());
     }
 }

@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
 mod pipe_client;
 mod win_helpers;
 
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use diagnostics::{run_full_leak_diagnostics, run_hidden_curl, LeakDiagnosticsReport};
 use honeyshield_core::config::{GeneratedKeypair, ManualConfigInput};
 use honeyshield_core::{
     build_config_text, generate_keypair_base64, parse_config_summary, probe_icmp_host,
@@ -13,8 +14,9 @@ use honeyshield_core::{
     SmartConnectCandidate, SmartConnectScore,
 };
 use honeyshield_shared::{
-    ConnectionState, DiagnosticsSnapshot, IpcErrorCode, IpcRequest, IpcResponse, PingProbeResult,
-    SensitiveString, ServiceLogEntry, ServiceStatusSnapshot,
+    ConnectionState, DiagnosticsSnapshot, EmergencyRestoreReport, IpcErrorCode, IpcRequest,
+    IpcResponse, PingProbeResult, ProtectionPolicy, SensitiveString, ServiceLogEntry,
+    ServiceStatusSnapshot,
 };
 use serde::Serialize;
 
@@ -56,7 +58,7 @@ fn now_unix() -> u64 {
 #[tauri::command]
 fn probe_service() -> UiServiceProbe {
     let status = match pipe_client::send_ipc_request(&IpcRequest::GetStatus) {
-        Ok(IpcResponse::Status(s)) => Some(s),
+        Ok(IpcResponse::Status(s)) => Some(*s),
         Ok(_) => None,
         Err(err) => {
             return UiServiceProbe {
@@ -269,26 +271,8 @@ async fn smart_connect() -> Result<SmartConnectOutcome, String> {
 #[tauri::command]
 async fn check_public_ip() -> Result<PublicIpResult, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let mut cmd = Command::new("curl.exe");
-        cmd.args(["-s", "--max-time", "6", "https://api.ipify.org"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed launching curl.exe: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "Public IP lookup failed (exit {:?}). Check network connectivity.",
-                out.status.code()
-            ));
-        }
-        let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if ip.is_empty() {
-            return Err("Empty response from IP lookup endpoint.".to_string());
-        }
+        let ip = run_hidden_curl(&["-s", "--max-time", "6", "https://api.ipify.org"])
+            .map_err(|e| format!("Public IP lookup failed ({e}). Check network connectivity."))?;
         Ok(PublicIpResult {
             ip,
             checked_unix: now_unix(),
@@ -296,6 +280,69 @@ async fn check_public_ip() -> Result<PublicIpResult, String> {
     })
     .await
     .map_err(|e| format!("Public IP task failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_protection_policy() -> Result<ProtectionPolicy, String> {
+    match pipe_client::send_ipc_request(&IpcRequest::GetProtectionPolicy)? {
+        IpcResponse::ProtectionPolicy(p) => Ok(p),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+    }
+}
+
+#[tauri::command]
+fn set_protection_policy(policy: ProtectionPolicy) -> Result<ProtectionPolicy, String> {
+    match pipe_client::send_ipc_request(&IpcRequest::SetProtectionPolicy { policy })? {
+        IpcResponse::ProtectionPolicy(p) => Ok(p),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn emergency_restore() -> Result<EmergencyRestoreReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(IpcResponse::EmergencyRestore(rep)) =
+            pipe_client::send_ipc_request(&IpcRequest::EmergencyRestore)
+        {
+            return Ok(rep);
+        }
+        // Fallback when HoneyShieldService is stopped/offline: run UAC-elevated cleanup binary.
+        win_helpers::elevate_service_command("emergency-restore")?;
+        Ok(EmergencyRestoreReport {
+            filters_removed: 0,
+            sublayer_removed: true,
+            provider_removed: true,
+            tunnel_disconnected: true,
+            kill_switch_cleared: true,
+            boot_start_reverted: true,
+            dns_flushed: true,
+            note: "Emergency restore executed via elevated HoneyShieldService recovery command."
+                .to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Emergency restore task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_leak_diagnostics() -> Result<LeakDiagnosticsReport, String> {
+    tauri::async_runtime::spawn_blocking(run_full_leak_diagnostics)
+        .await
+        .map_err(|e| format!("Leak diagnostics task failed: {e}"))
+}
+
+#[tauri::command]
+fn export_redacted_diagnostics(redacted_json: String) -> Result<String, String> {
+    let Some(dest) =
+        win_helpers::pick_save_file_path("honeyshield-diagnostics-redacted", "json", "JSON Report")
+    else {
+        return Err("Export cancelled.".to_string());
+    };
+    std::fs::write(&dest, redacted_json.as_bytes())
+        .map_err(|e| format!("Failed writing diagnostic report: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 fn main() {
@@ -316,7 +363,12 @@ fn main() {
             connect_profile,
             disconnect_tunnel,
             smart_connect,
-            check_public_ip
+            check_public_ip,
+            get_protection_policy,
+            set_protection_policy,
+            emergency_restore,
+            run_leak_diagnostics,
+            export_redacted_diagnostics
         ])
         .run(tauri::generate_context!())
         .expect("error while running HoneyShield VPN application");

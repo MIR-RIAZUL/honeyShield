@@ -29,6 +29,18 @@ pub fn redact_config_text(raw: &str) -> String {
         .join("\n")
 }
 
+/// Replaces any known sensitive values (public IP, exit IP, endpoints) cleanly with `[redacted]`.
+pub fn scrub_known_values(input: &str, secrets: &[&str]) -> String {
+    let mut out = input.to_string();
+    for &s in secrets {
+        let t = s.trim();
+        if !t.is_empty() && t.len() >= 4 {
+            out = out.replace(t, "[redacted]");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,5 +54,9 @@ mod tests {
         assert!(!out.contains("203.0.113.5"));
         assert!(out.contains("PrivateKey = [redacted]"));
         assert!(out.contains("Endpoint = [redacted]"));
+        assert_eq!(
+            scrub_known_values("IP 198.51.100.9 active", &["198.51.100.9"]),
+            "IP [redacted] active"
+        );
     }
 }

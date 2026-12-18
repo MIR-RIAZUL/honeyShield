@@ -1,15 +1,20 @@
 use honeyshield_shared::PingProbeResult;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 
-/// Probes an IPv4 host or hostname using Windows `IcmpSendEcho` (`iphlpapi.dll`),
-/// measuring average RTT (ms), jitter (mean absolute consecutive delta ms), and packet loss (%).
-#[cfg(windows)]
-pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResult {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MtuProbeResult {
+    pub reachable: bool,
+    pub path_mtu: Option<u32>,
+    pub max_payload_bytes: Option<u32>,
+    pub wireguard_1420_ok: bool,
+    pub note: String,
+}
 
-    let target_v4: Option<Ipv4Addr> = if let Ok(ip) = host.trim().parse::<IpAddr>() {
+#[cfg(windows)]
+fn resolve_ipv4_target(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.trim().parse::<IpAddr>() {
         match ip {
             IpAddr::V4(v4) => Some(v4),
             IpAddr::V6(_) => None,
@@ -24,19 +29,28 @@ pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResu
                     IpAddr::V6(_) => None,
                 })
             })
-    };
+    }
+}
 
-    let Some(v4) = target_v4 else {
-        return PingProbeResult {
-            reachable: false,
-            avg_ms: None,
-            jitter_ms: None,
-            loss_pct: 100.0,
-            sent: 0,
-            received: 0,
-            note: "No IPv4 address resolved for probe target.".to_string(),
-        };
-    };
+#[cfg(windows)]
+mod win_icmp {
+    use std::ffi::c_void;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    pub const IP_FLAG_DF: u8 = 0x02;
+    pub const IP_SUCCESS: u32 = 0;
+    pub const IP_PACKET_TOO_BIG: u32 = 11009;
+
+    #[repr(C)]
+    pub struct IpOptionInformation {
+        pub ttl: u8,
+        pub tos: u8,
+        pub flags: u8,
+        pub options_size: u8,
+        pub options_data: *mut u8,
+    }
 
     #[repr(C)]
     struct IcmpEchoReply {
@@ -47,15 +61,6 @@ pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResu
         reserved: u16,
         data: *mut c_void,
         options: IpOptionInformation,
-    }
-
-    #[repr(C)]
-    struct IpOptionInformation {
-        ttl: u8,
-        tos: u8,
-        flags: u8,
-        options_size: u8,
-        options_data: *mut u8,
     }
 
     type IcmpCreateFileFn = unsafe extern "system" fn() -> HANDLE;
@@ -71,85 +76,165 @@ pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResu
         timeout: u32,
     ) -> u32;
 
-    unsafe {
-        let dll_w: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
-        let hmod = LoadLibraryW(dll_w.as_ptr());
-        if hmod.is_null() {
-            return PingProbeResult {
-                reachable: false,
-                avg_ms: None,
-                jitter_ms: None,
-                loss_pct: 100.0,
-                sent: 0,
-                received: 0,
-                note: "Failed loading iphlpapi.dll.".to_string(),
+    pub fn send_single_echo(
+        v4: Ipv4Addr,
+        payload: &[u8],
+        dont_fragment: bool,
+        timeout_ms: u32,
+    ) -> Result<(u32, u32), String> {
+        unsafe {
+            let dll_w: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll_w.as_ptr());
+            if hmod.is_null() {
+                return Err("Failed loading iphlpapi.dll.".to_string());
+            }
+            let create_fn = GetProcAddress(hmod, c"IcmpCreateFile".as_ptr().cast::<u8>());
+            let close_fn = GetProcAddress(hmod, c"IcmpCloseHandle".as_ptr().cast::<u8>());
+            let send_fn = GetProcAddress(hmod, c"IcmpSendEcho".as_ptr().cast::<u8>());
+            let (Some(p_create), Some(p_close), Some(p_send)) = (create_fn, close_fn, send_fn)
+            else {
+                FreeLibrary(hmod);
+                return Err("ICMP APIs unavailable.".to_string());
             };
-        }
+            let icmp_create: IcmpCreateFileFn = std::mem::transmute(p_create);
+            let icmp_close: IcmpCloseHandleFn = std::mem::transmute(p_close);
+            let icmp_send: IcmpSendEchoFn = std::mem::transmute(p_send);
 
-        let create_fn = GetProcAddress(hmod, c"IcmpCreateFile".as_ptr().cast::<u8>());
-        let close_fn = GetProcAddress(hmod, c"IcmpCloseHandle".as_ptr().cast::<u8>());
-        let send_fn = GetProcAddress(hmod, c"IcmpSendEcho".as_ptr().cast::<u8>());
+            let handle = icmp_create();
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                FreeLibrary(hmod);
+                return Err("IcmpCreateFile failed.".to_string());
+            }
 
-        let (Some(p_create), Some(p_close), Some(p_send)) = (create_fn, close_fn, send_fn) else {
-            FreeLibrary(hmod);
-            return PingProbeResult {
-                reachable: false,
-                avg_ms: None,
-                jitter_ms: None,
-                loss_pct: 100.0,
-                sent: 0,
-                received: 0,
-                note: "ICMP APIs unavailable.".to_string(),
+            let dest_addr = u32::from_ne_bytes(v4.octets());
+            let mut reply_buf =
+                vec![0u8; std::mem::size_of::<IcmpEchoReply>() + payload.len() + 64];
+            let opts = IpOptionInformation {
+                ttl: 64,
+                tos: 0,
+                flags: if dont_fragment { IP_FLAG_DF } else { 0 },
+                options_size: 0,
+                options_data: std::ptr::null_mut(),
             };
-        };
-
-        let icmp_create: IcmpCreateFileFn = std::mem::transmute(p_create);
-        let icmp_close: IcmpCloseHandleFn = std::mem::transmute(p_close);
-        let icmp_send: IcmpSendEchoFn = std::mem::transmute(p_send);
-
-        let handle = icmp_create();
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            FreeLibrary(hmod);
-            return PingProbeResult {
-                reachable: false,
-                avg_ms: None,
-                jitter_ms: None,
-                loss_pct: 100.0,
-                sent: 0,
-                received: 0,
-                note: "IcmpCreateFile failed.".to_string(),
+            let opts_ptr = if dont_fragment {
+                &opts as *const IpOptionInformation
+            } else {
+                std::ptr::null()
             };
-        }
 
-        let dest_addr = u32::from_ne_bytes(v4.octets());
-        let payload = *b"HoneyShieldEcho!";
-        let mut reply_buf = vec![0u8; std::mem::size_of::<IcmpEchoReply>() + payload.len() + 32];
-        let mut rtts: Vec<f64> = Vec::new();
-        let probes = count.clamp(1, 10);
-
-        for _ in 0..probes {
             let count_rep = icmp_send(
                 handle,
                 dest_addr,
                 payload.as_ptr() as *const c_void,
                 payload.len() as u16,
-                std::ptr::null(),
+                opts_ptr,
                 reply_buf.as_mut_ptr() as *mut c_void,
                 reply_buf.len() as u32,
                 timeout_ms,
             );
-            if count_rep > 0 {
+
+            let out = if count_rep > 0 {
                 let rep = &*(reply_buf.as_ptr() as *const IcmpEchoReply);
-                if rep.status == 0 {
-                    rtts.push(rep.round_trip_time as f64);
-                }
-            }
+                Ok((rep.status, rep.round_trip_time))
+            } else {
+                Err("ICMP timeout".to_string())
+            };
+
+            icmp_close(handle);
+            FreeLibrary(hmod);
+            out
         }
+    }
+}
 
-        icmp_close(handle);
-        FreeLibrary(hmod);
+/// Probes an IPv4 host or hostname using Windows `IcmpSendEcho` (`iphlpapi.dll`),
+/// measuring average RTT (ms), jitter (mean absolute consecutive delta ms), and packet loss (%).
+#[cfg(windows)]
+pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResult {
+    let Some(v4) = resolve_ipv4_target(host) else {
+        return PingProbeResult {
+            reachable: false,
+            avg_ms: None,
+            jitter_ms: None,
+            loss_pct: 100.0,
+            sent: 0,
+            received: 0,
+            note: "No IPv4 address resolved for probe target.".to_string(),
+        };
+    };
 
-        compute_probe_stats(probes, &rtts)
+    let payload = *b"HoneyShieldEcho!";
+    let mut rtts: Vec<f64> = Vec::new();
+    let probes = count.clamp(1, 10);
+    for _ in 0..probes {
+        if let Ok((win_icmp::IP_SUCCESS, rtt)) =
+            win_icmp::send_single_echo(v4, &payload, false, timeout_ms)
+        {
+            rtts.push(rtt as f64);
+        }
+    }
+    compute_probe_stats(probes, &rtts)
+}
+
+/// Measures Path MTU over the active route using Windows `IcmpSendEcho` with `IP_FLAG_DF`.
+#[cfg(windows)]
+pub fn probe_path_mtu(host: &str, timeout_ms: u32) -> MtuProbeResult {
+    let Some(v4) = resolve_ipv4_target(host) else {
+        return MtuProbeResult {
+            reachable: false,
+            path_mtu: None,
+            max_payload_bytes: None,
+            wireguard_1420_ok: false,
+            note: "No IPv4 address resolved for MTU probe.".to_string(),
+        };
+    };
+
+    // Payload + 20 IPv4 + 8 ICMP = IP MTU (1392 -> 1420 WireGuard standard MTU).
+    const PAYLOADS: &[usize] = &[1472, 1452, 1412, 1392, 1372, 1332, 1252];
+    let mut saw_too_big = false;
+    for &sz in PAYLOADS {
+        let buf = vec![b'H'; sz];
+        match win_icmp::send_single_echo(v4, &buf, true, timeout_ms) {
+            Ok((win_icmp::IP_SUCCESS, _rtt)) => {
+                let pmtu = (sz as u32) + 28;
+                return MtuProbeResult {
+                    reachable: true,
+                    path_mtu: Some(pmtu),
+                    max_payload_bytes: Some(sz as u32),
+                    wireguard_1420_ok: pmtu >= 1420,
+                    note: format!(
+                        "DF probe succeeded at payload {sz} bytes (Path MTU {pmtu} bytes)."
+                    ),
+                };
+            }
+            Ok((win_icmp::IP_PACKET_TOO_BIG, _)) => {
+                saw_too_big = true;
+            }
+            _ => {}
+        }
+    }
+
+    MtuProbeResult {
+        reachable: saw_too_big,
+        path_mtu: None,
+        max_payload_bytes: None,
+        wireguard_1420_ok: false,
+        note: if saw_too_big {
+            "Path MTU below 1280 bytes (packet too big with DF set).".to_string()
+        } else {
+            "ICMP unreachable or blocked while probing Path MTU.".to_string()
+        },
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_path_mtu(_host: &str, _timeout_ms: u32) -> MtuProbeResult {
+    MtuProbeResult {
+        reachable: false,
+        path_mtu: None,
+        max_payload_bytes: None,
+        wireguard_1420_ok: false,
+        note: "MTU probing is Windows-only.".to_string(),
     }
 }
 

@@ -3,13 +3,15 @@ mod ipc_server;
 #[cfg(windows)]
 mod netconfig;
 #[cfg(windows)]
+mod policy;
+#[cfg(windows)]
 mod service_mgr;
 #[cfg(windows)]
 mod tunnel_supervisor;
 #[cfg(windows)]
 mod wfp_cleanup;
 #[cfg(windows)]
-mod wfp_tunnel;
+mod wfp_firewall;
 #[cfg(windows)]
 mod wireguard_nt;
 
@@ -30,7 +32,8 @@ mod windows_app {
 
     use crate::ipc_server::run_pipe_server;
     use crate::service_mgr::{
-        ensure_service_running, install_service, uninstall_service, SERVICE_NAME,
+        emergency_restore_system, ensure_service_running, install_service, uninstall_service,
+        SERVICE_NAME,
     };
     use crate::tunnel_supervisor::{SupervisorCmd, TunnelSupervisor};
     use crate::wfp_cleanup::cleanup_honeyshield_wfp;
@@ -114,7 +117,6 @@ mod windows_app {
             return;
         }
         set_status(SERVICE_START_PENDING, 0, 0);
-        let _ = cleanup_honeyshield_wfp();
         set_status(
             SERVICE_RUNNING,
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT,
@@ -129,8 +131,12 @@ mod windows_app {
                 1
             }
         };
+        let keep_strict = supervisor.current_policy().kill_switch
+            == honeyshield_shared::KillSwitchMode::StrictBoot;
         let _ = supervisor.send(SupervisorCmd::Shutdown);
-        let _ = cleanup_honeyshield_wfp();
+        if !keep_strict {
+            let _ = cleanup_honeyshield_wfp();
+        }
         set_status(SERVICE_STOPPED, 0, exit_code);
     }
 
@@ -150,6 +156,9 @@ mod windows_app {
                     "WFP cleanup complete: filters_removed={}, sublayer_removed={}, provider_removed={}",
                     r.filters_removed, r.sublayer_removed, r.provider_removed
                 );
+            }),
+            "emergency-restore" => emergency_restore_system(false).map(|r| {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap_or(r.note.clone()));
             }),
             "run" => {
                 if args.iter().any(|a| a == "--console") {
@@ -183,7 +192,7 @@ mod windows_app {
             }
             _ => {
                 println!(
-                    "HoneyShieldService\nUsage:\n  honeyshield-service install\n  honeyshield-service ensure-running\n  honeyshield-service uninstall\n  honeyshield-service cleanup-firewall\n  honeyshield-service run [--console]"
+                    "HoneyShieldService\nUsage:\n  honeyshield-service install\n  honeyshield-service ensure-running\n  honeyshield-service uninstall\n  honeyshield-service cleanup-firewall\n  honeyshield-service emergency-restore\n  honeyshield-service run [--console]"
                 );
                 Ok(())
             }

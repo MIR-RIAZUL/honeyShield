@@ -5,17 +5,23 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use honeyshield_core::config::{parse_config_strict, ParsedConfig};
-use honeyshield_core::{probe_icmp_host, redact_endpoint};
-use honeyshield_shared::{ConnectionState, EngineErrorCode, KillSwitchMode, ServiceStatusSnapshot};
+use honeyshield_core::{list_active_adapter_dns, probe_icmp_host, query_dns_udp, redact_endpoint};
+use honeyshield_shared::{
+    ConnectionState, DnsLeakMode, EmergencyRestoreReport, EngineErrorCode, Ipv6Mode,
+    KillSwitchMode, ProtectionPolicy, ServiceStatusSnapshot,
+};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use zeroize::Zeroizing;
 
 use crate::netconfig::{
-    add_route, configure_interface_addresses, configure_interface_metric_mtu, set_interface_dns,
-    wait_for_address_preferred, InterfaceChangeWatcher,
+    add_route, configure_interface_addresses, configure_interface_metric_mtu, flush_dns_cache,
+    is_interface_up_and_present, set_interface_dns_with_policy, wait_for_address_preferred,
+    InterfaceChangeWatcher,
 };
-use crate::wfp_tunnel::DynamicTunnelWfp;
+use crate::policy::{default_policy_path, load_policy_from_path, save_policy_to_path};
+use crate::service_mgr::{emergency_restore_system, set_boot_start_enabled};
+use crate::wfp_firewall::{ActiveTunnelWfpGuard, WfpController};
 use crate::wireguard_nt::{
     driver_logger_callback, filetime_to_unix_secs, push_service_log, WireGuardAdapterHandle,
     WireGuardAllowedIp, WireGuardInterface, WireGuardNt, WireGuardPeer, WIREGUARD_ADAPTER_LOG_ON,
@@ -32,6 +38,13 @@ pub enum SupervisorCmd {
         config_text: Zeroizing<String>,
     },
     Disconnect,
+    SetPolicy {
+        policy: ProtectionPolicy,
+        ack: mpsc::Sender<Result<ProtectionPolicy, String>>,
+    },
+    EmergencyRestore {
+        ack: mpsc::Sender<Result<EmergencyRestoreReport, String>>,
+    },
     NetworkChanged,
     PowerResumed,
     Shutdown,
@@ -41,7 +54,7 @@ struct ActiveTunnel {
     wg: Arc<WireGuardNt>,
     adapter: WireGuardAdapterHandle,
     luid: NET_LUID_LH,
-    _wfp: Option<DynamicTunnelWfp>,
+    _wfp: Option<ActiveTunnelWfpGuard>,
     _watcher: Option<InterfaceChangeWatcher>,
     config: ParsedConfig,
     profile_id: String,
@@ -49,6 +62,11 @@ struct ActiveTunnel {
     endpoint_redacted: String,
     tunnel_ip: String,
     dns_probe_target: Option<String>,
+    active_dns: Vec<String>,
+    doh_status_note: Option<String>,
+    full_tunnel_v4: bool,
+    tunnel_allows_ipv6: bool,
+    consecutive_stat_misses: u32,
     last_tx: u64,
     last_rx: u64,
     last_poll: Instant,
@@ -71,26 +89,37 @@ impl Drop for ActiveTunnel {
 pub struct TunnelSupervisor {
     tx: mpsc::Sender<SupervisorCmd>,
     status: Arc<Mutex<ServiceStatusSnapshot>>,
+    policy: Arc<Mutex<ProtectionPolicy>>,
     net_event_flag: Arc<AtomicBool>,
 }
 
 impl TunnelSupervisor {
     pub fn start() -> Self {
+        let initial_policy = load_policy_from_path(&default_policy_path());
         let (tx, rx) = mpsc::channel::<SupervisorCmd>();
-        let status = Arc::new(Mutex::new(ServiceStatusSnapshot::default()));
+        let status = Arc::new(Mutex::new(ServiceStatusSnapshot {
+            kill_switch: initial_policy.kill_switch,
+            allow_lan: initial_policy.allow_lan,
+            dns_mode: initial_policy.dns_mode,
+            ipv6_mode: initial_policy.ipv6_mode,
+            ..Default::default()
+        }));
+        let policy = Arc::new(Mutex::new(initial_policy));
         let net_event_flag = Arc::new(AtomicBool::new(false));
 
         let status_bg = Arc::clone(&status);
+        let policy_bg = Arc::clone(&policy);
         let net_flag_bg = Arc::clone(&net_event_flag);
         let tx_self = tx.clone();
 
         thread::spawn(move || {
-            supervisor_loop(rx, tx_self, status_bg, net_flag_bg);
+            supervisor_loop(rx, tx_self, status_bg, policy_bg, net_flag_bg);
         });
 
         Self {
             tx,
             status,
+            policy,
             net_event_flag,
         }
     }
@@ -105,10 +134,22 @@ impl TunnelSupervisor {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn set_kill_switch_mode(&self, mode: KillSwitchMode) {
-        if let Ok(mut g) = self.status.lock() {
-            g.kill_switch = mode;
-        }
+    pub fn current_policy(&self) -> ProtectionPolicy {
+        self.policy.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn apply_policy(&self, policy: ProtectionPolicy) -> Result<ProtectionPolicy, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(SupervisorCmd::SetPolicy { policy, ack: tx })?;
+        rx.recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "Timed out waiting for HoneyShieldService policy update.".to_string())?
+    }
+
+    pub fn emergency_restore(&self) -> Result<EmergencyRestoreReport, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(SupervisorCmd::EmergencyRestore { ack: tx })?;
+        rx.recv_timeout(Duration::from_secs(8))
+            .map_err(|_| "Timed out waiting for emergency restore.".to_string())?
     }
 
     pub fn driver_version_string() -> Option<String> {
@@ -150,29 +191,50 @@ fn resolve_peer_endpoints(
 ) -> Result<Vec<SocketAddr>, (EngineErrorCode, String)> {
     let mut out = Vec::with_capacity(cfg.peers.len());
     for peer in &cfg.peers {
+        if let Ok(ip) = peer.endpoint_host.parse::<IpAddr>() {
+            out.push(SocketAddr::new(ip, peer.endpoint_port));
+            continue;
+        }
+
         let addr_str = format!("{}:{}", peer.endpoint_host, peer.endpoint_port);
-        let sa = addr_str
-            .to_socket_addrs()
-            .map_err(|e| {
-                (
+        if let Ok(mut it) = addr_str.to_socket_addrs() {
+            if let Some(sa) = it.next() {
+                out.push(sa);
+                continue;
+            }
+        }
+
+        // Fallback when Kill Switch WFP blocks svchost/dnscache: honeyshield-service.exe
+        // is permitted by ALE_APP_ID weight 15, so query active physical NIC DNS directly via UDP 53.
+        let mut fallback_sa = None;
+        if let Ok(adapters) = list_active_adapter_dns() {
+            'outer: for ad in adapters {
+                if ad.friendly_name.eq_ignore_ascii_case("HoneyShield") {
+                    continue;
+                }
+                for dns_ip in ad.dns_servers {
+                    if let Ok(ips) = query_dns_udp(dns_ip, &peer.endpoint_host, 1200, false) {
+                        if let Some(&ip) = ips.first() {
+                            fallback_sa = Some(SocketAddr::new(ip, peer.endpoint_port));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        match fallback_sa {
+            Some(sa) => out.push(sa),
+            None => {
+                return Err((
                     EngineErrorCode::EndpointDnsFailed,
                     format!(
-                        "Failed resolving endpoint {}: {e}",
+                        "Failed resolving endpoint {}",
                         redact_endpoint(&peer.endpoint_host, peer.endpoint_port)
                     ),
-                )
-            })?
-            .next()
-            .ok_or_else(|| {
-                (
-                    EngineErrorCode::EndpointDnsFailed,
-                    format!(
-                        "No IP resolved for endpoint {}",
-                        redact_endpoint(&peer.endpoint_host, peer.endpoint_port)
-                    ),
-                )
-            })?;
-        out.push(sa);
+                ));
+            }
+        }
     }
     Ok(out)
 }
@@ -275,14 +337,64 @@ fn read_peer_stats(wg: &WireGuardNt, adapter: WireGuardAdapterHandle) -> Option<
     }
 }
 
-fn bring_up_tunnel(
+fn effective_dns_servers(cfg: &ParsedConfig, policy: &ProtectionPolicy) -> Vec<IpAddr> {
+    if policy.dns_mode != DnsLeakMode::FromConfig && !policy.custom_dns.is_empty() {
+        let custom: Vec<IpAddr> = policy
+            .custom_dns
+            .iter()
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+    }
+    cfg.dns_servers.clone()
+}
+
+fn sync_protection_fields(
+    g: &mut ServiceStatusSnapshot,
+    policy: &ProtectionPolicy,
+    active: Option<&ActiveTunnel>,
+) {
+    g.kill_switch = policy.kill_switch;
+    g.allow_lan = policy.allow_lan;
+    g.dns_mode = policy.dns_mode;
+    g.ipv6_mode = policy.ipv6_mode;
+
+    if let Some(tun) = active {
+        g.firewall_armed = policy.kill_switch != KillSwitchMode::Off || tun.full_tunnel_v4;
+        g.dns_leak_guard_active = true;
+        g.ipv6_blocked = !tun.tunnel_allows_ipv6 || policy.ipv6_mode == Ipv6Mode::BlockAll;
+        g.active_tunnel_dns = tun.active_dns.clone();
+        g.doh_status_note = tun.doh_status_note.clone();
+    } else {
+        g.firewall_armed = policy.kill_switch != KillSwitchMode::Off;
+        g.dns_leak_guard_active = policy.kill_switch != KillSwitchMode::Off;
+        g.ipv6_blocked = policy.kill_switch != KillSwitchMode::Off;
+        g.active_tunnel_dns = Vec::new();
+        g.doh_status_note = None;
+    }
+}
+
+struct ConnectTarget {
     profile_id: String,
     profile_name: String,
     cfg: ParsedConfig,
+}
+
+fn bring_up_tunnel(
+    target: ConnectTarget,
+    policy: &ProtectionPolicy,
+    wfp_ctrl: &WfpController,
     rx: &mpsc::Receiver<SupervisorCmd>,
     tx_self: &mpsc::Sender<SupervisorCmd>,
     status: &Arc<Mutex<ServiceStatusSnapshot>>,
 ) -> Result<ActiveTunnel, (EngineErrorCode, String)> {
+    let ConnectTarget {
+        profile_id,
+        profile_name,
+        cfg,
+    } = target;
     let update_phase = |note: &str| {
         if let Ok(mut g) = status.lock() {
             g.phase_note = note.to_string();
@@ -292,7 +404,6 @@ fn bring_up_tunnel(
 
     update_phase("Resolving peer endpoint...");
     let resolved = resolve_peer_endpoints(&cfg)?;
-    let primary_ep_ip = resolved.first().map(|sa| (sa.ip(), sa.port()));
     let endpoint_redacted = cfg
         .peers
         .first()
@@ -304,14 +415,31 @@ fn bring_up_tunnel(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let dns_probe_target = cfg
-        .dns_servers
+
+    let has_v4 = cfg.addresses.iter().any(|a| a.addr.is_ipv4());
+    let has_v6 = cfg.addresses.iter().any(|a| a.addr.is_ipv6());
+    let allow_v6_routes = policy.ipv6_mode != Ipv6Mode::BlockAll && has_v6;
+    let tunnel_allows_ipv6 = allow_v6_routes
+        && cfg
+            .peers
+            .iter()
+            .any(|p| p.allowed_ips.iter().any(|a| a.addr.is_ipv6()));
+    let chosen_dns = effective_dns_servers(&cfg, policy);
+    let filtered_dns: Vec<IpAddr> = chosen_dns
+        .into_iter()
+        .filter(|ip| ip.is_ipv4() || tunnel_allows_ipv6)
+        .collect();
+    let dns_probe_target = filtered_dns
         .iter()
         .find(|ip| ip.is_ipv4())
         .map(ToString::to_string);
+    let active_dns: Vec<String> = filtered_dns.iter().map(ToString::to_string).collect();
 
-    let full_tunnel =
-        cfg.peers.len() == 1 && cfg.peers[0].allowed_ips.iter().any(|a| a.prefix_len == 0);
+    let full_tunnel_v4 = cfg.peers.iter().any(|p| {
+        p.allowed_ips
+            .iter()
+            .any(|a| a.addr.is_ipv4() && a.prefix_len == 0)
+    });
 
     update_phase("Loading WireGuardNT driver...");
     let wg = unsafe { WireGuardNt::load() }.map_err(|e| {
@@ -376,7 +504,13 @@ fn bring_up_tunnel(
         ));
     }
 
-    let wfp = match DynamicTunnelWfp::activate(luid_val, primary_ep_ip, full_tunnel) {
+    let wfp = match wfp_ctrl.activate_tunnel(
+        luid_val,
+        &resolved,
+        full_tunnel_v4,
+        tunnel_allows_ipv6,
+        policy,
+    ) {
         Ok(guard) => Some(guard),
         Err(e) => {
             unsafe { (wg.close_adapter)(adapter) };
@@ -396,28 +530,33 @@ fn bring_up_tunnel(
     }
 
     update_phase("Applying IP address, metric, routes, and DNS...");
+    let mut doh_status_note: Option<String> = None;
     let net_res = unsafe {
         (|| -> Result<(), String> {
-            configure_interface_addresses(luid, &cfg.addresses)?;
-            let has_v4 = cfg.addresses.iter().any(|a| a.addr.is_ipv4());
-            let has_v6 = cfg.addresses.iter().any(|a| a.addr.is_ipv6());
+            let addrs: Vec<_> = cfg
+                .addresses
+                .iter()
+                .copied()
+                .filter(|a| a.addr.is_ipv4() || allow_v6_routes)
+                .collect();
+            configure_interface_addresses(luid, &addrs)?;
             let mtu = cfg.mtu.unwrap_or(1420);
             if has_v4 {
                 let _ = configure_interface_metric_mtu(luid, AF_INET, mtu);
             }
-            if has_v6 {
+            if allow_v6_routes {
                 let _ = configure_interface_metric_mtu(luid, AF_INET6, mtu);
             }
             for p in &cfg.peers {
                 for a in &p.allowed_ips {
-                    if a.addr.is_ipv6() && !has_v6 {
+                    if a.addr.is_ipv6() && !allow_v6_routes {
                         continue;
                     }
                     add_route(luid, *a)?;
                 }
             }
-            set_interface_dns(luid, &cfg.dns_servers)?;
-            wait_for_address_preferred(luid, cfg.addresses.first().copied());
+            doh_status_note = set_interface_dns_with_policy(luid, &filtered_dns, policy)?;
+            wait_for_address_preferred(luid, addrs.first().copied());
             Ok(())
         })()
     };
@@ -491,6 +630,11 @@ fn bring_up_tunnel(
         endpoint_redacted,
         tunnel_ip,
         dns_probe_target,
+        active_dns,
+        doh_status_note,
+        full_tunnel_v4,
+        tunnel_allows_ipv6,
+        consecutive_stat_misses: 0,
         last_tx: tx_b,
         last_rx: rx_b,
         last_poll: Instant::now(),
@@ -503,27 +647,146 @@ fn supervisor_loop(
     rx: mpsc::Receiver<SupervisorCmd>,
     tx_self: mpsc::Sender<SupervisorCmd>,
     status: Arc<Mutex<ServiceStatusSnapshot>>,
+    policy_arc: Arc<Mutex<ProtectionPolicy>>,
     net_event_flag: Arc<AtomicBool>,
 ) {
     let mut active: Option<ActiveTunnel> = None;
+    let mut wfp_ctrl = WfpController::new();
+    let mut current_policy = policy_arc.lock().map(|g| g.clone()).unwrap_or_default();
+
+    // Apply persisted boot/kill-switch policy immediately before any UI or IPC connects.
+    match wfp_ctrl.apply_standby_policy(&current_policy) {
+        Ok(()) => {
+            if current_policy.kill_switch == KillSwitchMode::StrictBoot {
+                push_service_log(
+                    "INFO",
+                    "Boot-time Strict WFP kill switch armed before UI startup.",
+                );
+            }
+        }
+        Err(e) => {
+            push_service_log("ERR", format!("Startup WFP reconciliation failed: {e}"));
+        }
+    }
+    if let Ok(mut g) = status.lock() {
+        sync_protection_fields(&mut g, &current_policy, None);
+    }
+
     let mut last_rebind_attempt = Instant::now() - Duration::from_secs(60);
 
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(SupervisorCmd::Shutdown) => {
                 active.take();
+                if current_policy.kill_switch != KillSwitchMode::StrictBoot {
+                    let _ = wfp_ctrl.disarm_all();
+                }
                 break;
             }
             Ok(SupervisorCmd::Disconnect) => {
                 active.take();
+                let _ = flush_dns_cache();
                 if let Ok(mut g) = status.lock() {
-                    let ks = g.kill_switch;
                     *g = ServiceStatusSnapshot {
-                        kill_switch: ks,
                         note: "Disconnected cleanly.".to_string(),
                         ..Default::default()
                     };
+                    sync_protection_fields(&mut g, &current_policy, None);
                 }
+            }
+            Ok(SupervisorCmd::SetPolicy {
+                policy: new_pol,
+                ack,
+            }) => {
+                let res = (|| -> Result<ProtectionPolicy, String> {
+                    if let Some(ref mut tun) = active {
+                        // Drop active dynamic tunnel permits before standby swap/cleanup so
+                        // `KillSwitchMode::Off` can delete the sublayer cleanly if desired.
+                        tun._wfp = None;
+                    }
+                    wfp_ctrl.apply_standby_policy(&new_pol)?;
+                    let want_boot = new_pol.kill_switch == KillSwitchMode::StrictBoot;
+                    let _ = set_boot_start_enabled(want_boot);
+                    save_policy_to_path(&default_policy_path(), &new_pol)?;
+                    current_policy = new_pol.clone();
+                    if let Ok(mut pg) = policy_arc.lock() {
+                        *pg = new_pol.clone();
+                    }
+
+                    // If tunnel is currently up, re-apply WFP & interface DNS dynamically without dropping connection.
+                    if let Some(ref mut tun) = active {
+                        let resolved = resolve_peer_endpoints(&tun.config).unwrap_or_default();
+                        tun._wfp = Some(wfp_ctrl.activate_tunnel(
+                            unsafe { tun.luid.Value },
+                            &resolved,
+                            tun.full_tunnel_v4,
+                            tun.tunnel_allows_ipv6,
+                            &current_policy,
+                        )?);
+                        let chosen = effective_dns_servers(&tun.config, &current_policy);
+                        let filtered: Vec<IpAddr> = chosen
+                            .into_iter()
+                            .filter(|ip| ip.is_ipv4() || tun.tunnel_allows_ipv6)
+                            .collect();
+                        if !filtered.is_empty() {
+                            tun.doh_status_note = unsafe {
+                                set_interface_dns_with_policy(tun.luid, &filtered, &current_policy)
+                            }?;
+                            tun.active_dns = filtered.iter().map(ToString::to_string).collect();
+                            tun.dns_probe_target = filtered
+                                .iter()
+                                .find(|ip| ip.is_ipv4())
+                                .map(ToString::to_string);
+                        }
+                    }
+
+                    if let Ok(mut g) = status.lock() {
+                        sync_protection_fields(&mut g, &current_policy, active.as_ref());
+                    }
+                    push_service_log(
+                        "INFO",
+                        format!(
+                            "Protection policy updated: kill_switch={:?}, allow_lan={}, dns_mode={:?}, ipv6_mode={:?}",
+                            current_policy.kill_switch,
+                            current_policy.allow_lan,
+                            current_policy.dns_mode,
+                            current_policy.ipv6_mode
+                        ),
+                    );
+                    Ok(current_policy.clone())
+                })();
+                let _ = ack.send(res);
+            }
+            Ok(SupervisorCmd::EmergencyRestore { ack }) => {
+                let had_tunnel = active.take().is_some();
+                let pre_wfp = wfp_ctrl.disarm_all().unwrap_or_default();
+                let res = emergency_restore_system(had_tunnel).map(|mut rep| {
+                    rep.filters_removed = rep.filters_removed.max(pre_wfp.filters_removed);
+                    rep.sublayer_removed |= pre_wfp.sublayer_removed;
+                    rep.provider_removed |= pre_wfp.provider_removed;
+                    rep.kill_switch_cleared |=
+                        pre_wfp.filters_removed > 0 || pre_wfp.sublayer_removed;
+                    current_policy.kill_switch = KillSwitchMode::Off;
+                    if let Ok(mut pg) = policy_arc.lock() {
+                        pg.kill_switch = KillSwitchMode::Off;
+                    }
+                    if let Ok(mut g) = status.lock() {
+                        *g = ServiceStatusSnapshot {
+                            note: rep.note.clone(),
+                            ..Default::default()
+                        };
+                        sync_protection_fields(&mut g, &current_policy, None);
+                    }
+                    push_service_log(
+                        "WARN",
+                        format!(
+                            "Emergency Restore completed: removed {} WFP filters, cleared kill switch.",
+                            rep.filters_removed
+                        ),
+                    );
+                    rep
+                });
+                let _ = ack.send(res);
             }
             Ok(SupervisorCmd::Connect {
                 profile_id,
@@ -539,6 +802,7 @@ fn supervisor_loop(
                             g.error_code = EngineErrorCode::InvalidConfig;
                             g.note = e.to_string();
                             g.phase_note = e.to_string();
+                            sync_protection_fields(&mut g, &current_policy, None);
                         }
                         continue;
                     }
@@ -546,22 +810,25 @@ fn supervisor_loop(
                 drop(config_text);
 
                 if let Ok(mut g) = status.lock() {
-                    let ks = g.kill_switch;
                     *g = ServiceStatusSnapshot {
                         state: ConnectionState::Connecting,
                         phase_note: "Starting connection...".to_string(),
-                        kill_switch: ks,
                         active_profile_id: Some(profile_id.clone()),
                         active_profile_name: Some(profile_name.clone()),
                         note: "Establishing WireGuardNT tunnel...".to_string(),
                         ..Default::default()
                     };
+                    sync_protection_fields(&mut g, &current_policy, None);
                 }
 
                 match bring_up_tunnel(
-                    profile_id.clone(),
-                    profile_name.clone(),
-                    parsed,
+                    ConnectTarget {
+                        profile_id: profile_id.clone(),
+                        profile_name: profile_name.clone(),
+                        cfg: parsed,
+                    },
+                    &current_policy,
+                    &wfp_ctrl,
                     &rx,
                     &tx_self,
                     &status,
@@ -577,17 +844,17 @@ fn supervisor_loop(
                             g.reconnect_attempt = 0;
                             g.phase_note = "Handshake verified; traffic flowing.".to_string();
                             g.note = "Connected".to_string();
+                            sync_protection_fields(&mut g, &current_policy, Some(&tun));
                         }
                         active = Some(tun);
                     }
                     Err((EngineErrorCode::None, msg)) => {
                         if let Ok(mut g) = status.lock() {
-                            let ks = g.kill_switch;
                             *g = ServiceStatusSnapshot {
-                                kill_switch: ks,
                                 note: msg,
                                 ..Default::default()
                             };
+                            sync_protection_fields(&mut g, &current_policy, None);
                         }
                     }
                     Err((code, msg)) => {
@@ -599,6 +866,7 @@ fn supervisor_loop(
                             g.note = msg;
                             g.adapter_luid = None;
                             g.tunnel_ip = None;
+                            sync_protection_fields(&mut g, &current_policy, None);
                         }
                     }
                 }
@@ -696,17 +964,19 @@ fn supervisor_loop(
                 match action_after {
                     Some("shutdown") => {
                         active.take();
+                        if current_policy.kill_switch != KillSwitchMode::StrictBoot {
+                            let _ = wfp_ctrl.disarm_all();
+                        }
                         break;
                     }
                     Some("disconnect") => {
                         active.take();
                         if let Ok(mut g) = status.lock() {
-                            let ks = g.kill_switch;
                             *g = ServiceStatusSnapshot {
-                                kill_switch: ks,
                                 note: "Disconnected cleanly.".to_string(),
                                 ..Default::default()
                             };
+                            sync_protection_fields(&mut g, &current_policy, None);
                         }
                     }
                     Some("exhausted") => {
@@ -722,6 +992,7 @@ fn supervisor_loop(
                             g.phase_note = g.note.clone();
                             g.adapter_luid = None;
                             g.tunnel_ip = None;
+                            sync_protection_fields(&mut g, &current_policy, None);
                         }
                     }
                     _ => {}
@@ -731,9 +1002,13 @@ fn supervisor_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // Periodic 1s live stats & handshake freshness check when connected.
+        // Periodic 1s live stats, adapter presence guard, and handshake freshness check.
+        let mut adapter_dropped = false;
         if let Some(ref mut tun) = active {
-            if let Some((tx_b, rx_b, hs)) = read_peer_stats(&tun.wg, tun.adapter) {
+            if !is_interface_up_and_present(tun.luid) {
+                adapter_dropped = true;
+            } else if let Some((tx_b, rx_b, hs)) = read_peer_stats(&tun.wg, tun.adapter) {
+                tun.consecutive_stat_misses = 0;
                 let dt = tun.last_poll.elapsed().as_secs_f64().max(0.2);
                 let tx_bps = ((tx_b.saturating_sub(tun.last_tx)) as f64 / dt) as u64;
                 let rx_bps = ((rx_b.saturating_sub(tun.last_rx)) as f64 / dt) as u64;
@@ -771,6 +1046,7 @@ fn supervisor_loop(
                     g.tunnel_ip = Some(tun.tunnel_ip.clone());
                     let luid_v = unsafe { tun.luid.Value };
                     g.adapter_luid = Some(format!("0x{luid_v:016X}"));
+                    sync_protection_fields(&mut g, &current_policy, Some(tun));
                     if let Some(p) = probe_update {
                         g.tunnel_ping_ms = p.avg_ms;
                         g.tunnel_jitter_ms = p.jitter_ms;
@@ -781,6 +1057,32 @@ fn supervisor_loop(
                 if stale {
                     let _ = tx_self.send(SupervisorCmd::NetworkChanged);
                 }
+            } else {
+                tun.consecutive_stat_misses += 1;
+                if tun.consecutive_stat_misses >= 2 {
+                    adapter_dropped = true;
+                }
+            }
+        }
+        if adapter_dropped {
+            push_service_log(
+                "ERR",
+                "HoneyShield tunnel adapter was disabled or removed externally; failing closed.",
+            );
+            active.take();
+            if let Ok(mut g) = status.lock() {
+                g.state = ConnectionState::Error;
+                g.error_code = EngineErrorCode::AdapterCreateFailed;
+                g.note = if current_policy.kill_switch != KillSwitchMode::Off {
+                    "Tunnel adapter dropped/disabled externally; Kill Switch kept traffic blocked."
+                        .to_string()
+                } else {
+                    "Tunnel adapter was disabled or removed externally.".to_string()
+                };
+                g.phase_note = g.note.clone();
+                g.adapter_luid = None;
+                g.tunnel_ip = None;
+                sync_protection_fields(&mut g, &current_policy, None);
             }
         }
     }

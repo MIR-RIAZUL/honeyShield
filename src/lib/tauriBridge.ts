@@ -2,9 +2,12 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   ConfigSummary,
   ConfigValidationError,
+  EmergencyRestoreReport,
   GeneratedKeypair,
+  LeakDiagnosticsReport,
   ManualConfigInput,
   ProfileMetadata,
+  ProtectionPolicy,
   PublicIpResult,
   SmartConnectOutcome,
   UiServiceProbe,
@@ -112,6 +115,70 @@ export async function checkPublicIp(): Promise<PublicIpResult> {
     return invoke<PublicIpResult>('check_public_ip');
   }
   throw new Error('Public IP check runs in Tauri desktop runtime.');
+}
+
+export async function getProtectionPolicy(): Promise<ProtectionPolicy> {
+  if (isTauriRuntime()) {
+    return invoke<ProtectionPolicy>('get_protection_policy');
+  }
+  return {
+    killSwitch: 'off',
+    allowLan: false,
+    dnsMode: 'from_config',
+    customDns: [],
+    dohTemplate: null,
+    dotHostname: null,
+    ipv6Mode: 'tunnel_or_block',
+  };
+}
+
+export async function setProtectionPolicy(policy: ProtectionPolicy): Promise<ProtectionPolicy> {
+  if (!isTauriRuntime()) {
+    throw new Error('Applying kernel WFP policies requires Windows Tauri runtime.');
+  }
+  return invoke<ProtectionPolicy>('set_protection_policy', { policy });
+}
+
+export async function emergencyRestore(): Promise<EmergencyRestoreReport> {
+  if (!isTauriRuntime()) {
+    throw new Error('Emergency restore requires Windows Tauri runtime.');
+  }
+  return invoke<EmergencyRestoreReport>('emergency_restore');
+}
+
+export async function runLeakDiagnostics(): Promise<LeakDiagnosticsReport> {
+  if (isTauriRuntime()) {
+    return invoke<LeakDiagnosticsReport>('run_leak_diagnostics');
+  }
+  return {
+    generatedUnix: Math.floor(Date.now() / 1000),
+    serviceReachable: false,
+    publicIpV4: null,
+    publicIpV6: null,
+    dnsResolversSeen: [],
+    physicalDnsBlocked: null,
+    handshakeAgeSecs: null,
+    killSwitch: 'off',
+    firewallArmed: false,
+    activeFilters: 0,
+    mtuProbe: {
+      reachable: false,
+      pathMtu: null,
+      maxPayloadBytes: null,
+      wireguard1420Ok: false,
+      note: 'Run in Windows desktop app to probe DF Path MTU.',
+    },
+    checks: [],
+    redactedJson: JSON.stringify(
+      { note: 'Browser preview mode; run on Windows desktop for live checks.' },
+      null,
+      2,
+    ),
+  };
+}
+
+export async function exportRedactedDiagnostics(redactedJson: string): Promise<string> {
+  return invoke<string>('export_redacted_diagnostics', { redactedJson });
 }
 
 function makeConfigError(

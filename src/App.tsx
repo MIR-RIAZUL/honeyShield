@@ -4,13 +4,18 @@ import {
   checkPublicIp,
   connectProfile,
   disconnectTunnel,
+  emergencyRestore,
   ensureServiceRunning,
+  getProtectionPolicy,
   listProfiles,
   probeService,
+  setProtectionPolicy,
   smartConnect,
 } from './lib/tauriBridge';
 import type {
+  EmergencyRestoreReport,
   ProfileMetadata,
+  ProtectionPolicy,
   PublicIpResult,
   SmartConnectScore,
   ThroughputSample,
@@ -87,6 +92,20 @@ export function App() {
   const [checkingIp, setCheckingIp] = useState(false);
   const [ipError, setIpError] = useState<string | null>(null);
 
+  const [policy, setPolicy] = useState<ProtectionPolicy>({
+    killSwitch: 'off',
+    allowLan: false,
+    dnsMode: 'from_config',
+    customDns: [],
+    dohTemplate: null,
+    dotHostname: null,
+    ipv6Mode: 'tunnel_or_block',
+  });
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policySuccess, setPolicySuccess] = useState<string | null>(null);
+  const [restoreReport, setRestoreReport] = useState<EmergencyRestoreReport | null>(null);
+
   const t = getDictionary(locale);
 
   const refreshProfiles = useCallback(async () => {
@@ -127,7 +146,48 @@ export function App() {
   useEffect(() => {
     void refreshProbe();
     void refreshProfiles();
+    void getProtectionPolicy()
+      .then(setPolicy)
+      .catch(() => {});
   }, [refreshProbe, refreshProfiles]);
+
+  const handleApplyPolicy = async (next: ProtectionPolicy) => {
+    setPolicyError(null);
+    setPolicySuccess(null);
+    setRestoreReport(null);
+    setPolicyBusy(true);
+    try {
+      const saved = await setProtectionPolicy(next);
+      setPolicy(saved);
+      setPolicySuccess(t.protection.policySavedMsg);
+      await refreshProbe();
+    } catch (err) {
+      setPolicyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handleEmergencyRestore = async (): Promise<EmergencyRestoreReport | null> => {
+    setPolicyError(null);
+    setPolicySuccess(null);
+    setActionError(null);
+    setPolicyBusy(true);
+    try {
+      const rep = await emergencyRestore();
+      setRestoreReport(rep);
+      setPolicy((prev) => ({ ...prev, killSwitch: 'off' }));
+      await refreshProbe();
+      return rep;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPolicyError(msg);
+      setActionError(msg);
+      return null;
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
 
   // Adaptive polling: 1s while tunnel active/connecting, 3s when idle
   useEffect(() => {
@@ -362,6 +422,7 @@ export function App() {
                 ipError={ipError}
                 onCheckPublicIp={() => void handleCheckPublicIp()}
                 onGoToServers={() => setScreen('servers')}
+                onEmergencyRestore={() => void handleEmergencyRestore()}
               />
             )}
             {screen === 'servers' && (
@@ -385,7 +446,19 @@ export function App() {
                 nowUnix={nowUnix}
               />
             )}
-            {screen === 'protection' && <ProtectionScreen locale={locale} />}
+            {screen === 'protection' && (
+              <ProtectionScreen
+                locale={locale}
+                probe={probe}
+                policy={policy}
+                onApplyPolicy={handleApplyPolicy}
+                onEmergencyRestore={handleEmergencyRestore}
+                policyBusy={policyBusy}
+                policyError={policyError}
+                policySuccess={policySuccess}
+                restoreReport={restoreReport}
+              />
+            )}
             {screen === 'settings' && (
               <SettingsScreen
                 locale={locale}
@@ -404,6 +477,7 @@ export function App() {
                 onRefresh={() => void refreshProbe()}
                 onStartService={() => void handleStartService()}
                 startingService={startingService}
+                onEmergencyRestore={handleEmergencyRestore}
               />
             )}
             {screen === 'help' && <HelpScreen locale={locale} />}

@@ -37,12 +37,12 @@ mod inner {
         Err("honeyshield-service.exe not found next to application or in target directory. Build `cargo build -p honeyshield-service` first.".to_string())
     }
 
-    /// Triggers a Windows UAC elevation prompt to install/start `HoneyShieldService`.
-    pub fn elevate_ensure_service_running() -> Result<(), String> {
+    /// Triggers a Windows UAC elevation prompt to execute a HoneyShieldService CLI subcommand.
+    pub fn elevate_service_command(subcommand: &str) -> Result<(), String> {
         let svc_exe = find_service_exe()?;
         let verb = to_wstr("runas");
         let file = to_wstr(&svc_exe.to_string_lossy());
-        let params = to_wstr("ensure-running");
+        let params = to_wstr(subcommand);
 
         unsafe {
             let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -70,7 +70,7 @@ mod inner {
                 CloseHandle(sei.hProcess);
                 if exit_code != 0 {
                     return Err(format!(
-                        "honeyshield-service ensure-running exited with code {exit_code}."
+                        "honeyshield-service {subcommand} exited with code {exit_code}."
                     ));
                 }
             }
@@ -78,8 +78,16 @@ mod inner {
         Ok(())
     }
 
-    /// Opens native Windows Save File dialog so decrypted `.conf` keys never enter JS memory.
-    pub fn pick_export_conf_path(default_name: &str) -> Option<PathBuf> {
+    pub fn elevate_ensure_service_running() -> Result<(), String> {
+        elevate_service_command("ensure-running")
+    }
+
+    /// Opens native Windows Save File dialog cleanly with extension filter.
+    pub fn pick_save_file_path(
+        default_name: &str,
+        ext: &str,
+        filter_label: &str,
+    ) -> Option<PathBuf> {
         let mut buf = [0u16; 512];
         let sanitized: String = default_name
             .chars()
@@ -91,14 +99,15 @@ mod inner {
                 }
             })
             .collect();
-        let initial: Vec<u16> = format!("{sanitized}.conf").encode_utf16().collect();
+        let initial: Vec<u16> = format!("{sanitized}.{ext}").encode_utf16().collect();
         let copy_len = initial.len().min(buf.len() - 1);
         buf[..copy_len].copy_from_slice(&initial[..copy_len]);
 
-        let filter: Vec<u16> = "WireGuard Config (*.conf)\0*.conf\0All Files (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let def_ext = to_wstr("conf");
+        let filter: Vec<u16> =
+            format!("{filter_label} (*.{ext})\0*.{ext}\0All Files (*.*)\0*.*\0\0")
+                .encode_utf16()
+                .collect();
+        let def_ext = to_wstr(ext);
 
         unsafe {
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
@@ -116,14 +125,31 @@ mod inner {
             }
         }
     }
+
+    /// Opens native Windows Save File dialog so decrypted `.conf` keys never enter JS memory.
+    pub fn pick_export_conf_path(default_name: &str) -> Option<PathBuf> {
+        pick_save_file_path(default_name, "conf", "WireGuard Config")
+    }
 }
 
 #[cfg(not(windows))]
 mod inner {
     use std::path::PathBuf;
 
+    pub fn elevate_service_command(_subcommand: &str) -> Result<(), String> {
+        Err("Windows service management is only supported on Windows.".to_string())
+    }
+
     pub fn elevate_ensure_service_running() -> Result<(), String> {
         Err("Windows service management is only supported on Windows.".to_string())
+    }
+
+    pub fn pick_save_file_path(
+        _default_name: &str,
+        _ext: &str,
+        _filter_label: &str,
+    ) -> Option<PathBuf> {
+        None
     }
 
     pub fn pick_export_conf_path(_default_name: &str) -> Option<PathBuf> {
@@ -131,4 +157,7 @@ mod inner {
     }
 }
 
-pub use inner::{elevate_ensure_service_running, pick_export_conf_path};
+pub use inner::{
+    elevate_ensure_service_running, elevate_service_command, pick_export_conf_path,
+    pick_save_file_path,
+};
