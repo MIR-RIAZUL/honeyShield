@@ -194,6 +194,7 @@ export interface UsageStatsSnapshot {
   totalTxBytes: number;
   totalSessions: number;
   totalConnectedSecs: number;
+  lastSessionTickUnix?: number | null;
   stabilityEvents: StabilityEvent[];
   latencyHistory: LatencySample[];
 }
@@ -245,7 +246,21 @@ export interface ProfileMetadata {
   loadPct: number | null;
   mtuOverride: number | null;
   keepaliveOverride: number | null;
+  configSha256?: string | null;
   summary: ConfigSummary;
+}
+
+export type ProfileIntegrityStatus =
+  | 'verified'
+  | 'unhashed_legacy'
+  | 'tampered'
+  | 'missing_payload';
+
+export interface ProfileIntegrityReport {
+  profileId: string;
+  profileName: string;
+  status: ProfileIntegrityStatus;
+  detail: string;
 }
 
 export interface ProfileMetadataPatch {

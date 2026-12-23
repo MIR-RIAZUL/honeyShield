@@ -7,15 +7,13 @@ import '@fontsource/ibm-plex-sans/600.css';
 import '@fontsource/ibm-plex-sans/700.css';
 import '@fontsource/ibm-plex-mono/400.css';
 import '@fontsource/ibm-plex-mono/600.css';
-import '@fontsource/noto-sans-bengali/400.css';
-import '@fontsource/noto-sans-bengali/600.css';
-import '@fontsource/noto-sans-bengali/700.css';
 
 import './styles/tokens.css';
 import './styles/app.css';
 import App from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
-// Apply theme & locale synchronously before React mounts to avoid any first-paint flash.
+// Apply theme & text scale synchronously before React mounts to avoid any first-paint flash.
 (() => {
   const params = new URLSearchParams(window.location.search);
   const qTheme = params.get('theme');
@@ -33,10 +31,18 @@ import App from './App';
         ? 'dark'
         : 'light';
   document.documentElement.setAttribute('data-theme', resolved);
+  document.documentElement.lang = 'en';
+
+  const scale = localStorage.getItem('hs_text_scale');
+  if (scale === '115' || scale === '130') {
+    document.documentElement.setAttribute('data-text-scale', scale);
+  }
 })();
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

@@ -8,13 +8,14 @@ import {
   Pencil,
   Power,
   QrCode,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Trash2,
   Upload,
+  Zap,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 import { formatConfigError } from '../i18n/errors';
 import { decodeQrImageFile } from '../lib/qrDecode';
 import {
@@ -34,7 +35,6 @@ import {
 import type { ConfigSummary, ProfileMetadata, SmartConnectScore } from '../types/ipc';
 
 interface ServersScreenProps {
-  locale: Locale;
   profiles: ProfileMetadata[];
   selectedProfileId: string;
   serviceReachable: boolean;
@@ -62,7 +62,6 @@ AllowedIPs = 0.0.0.0/0, ::/0
 PersistentKeepalive = 25`;
 
 export function ServersScreen({
-  locale,
   profiles,
   selectedProfileId,
   serviceReachable,
@@ -72,7 +71,7 @@ export function ServersScreen({
   onSmartConnect,
   smartScores,
 }: ServersScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
 
   // List filter/search & row actions
   const [search, setSearch] = useState('');
@@ -282,7 +281,7 @@ export function ServersScreen({
             disabled={!serviceReachable || profiles.length === 0 || isConnected}
             onClick={onSmartConnect}
           >
-            <Sparkles size={15} aria-hidden="true" />
+            <Zap size={15} aria-hidden="true" />
             <span>{t.servers.probeAllBtn}</span>
           </button>
         </div>
@@ -365,7 +364,27 @@ export function ServersScreen({
         )}
 
         {filteredProfiles.length === 0 ? (
-          <p className="muted-text">{t.servers.emptyList}</p>
+          <div className="empty-state">
+            <p className="muted-text">{t.servers.emptyList}</p>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setTab('paste')}
+              >
+                <FileCode2 size={14} aria-hidden="true" />
+                <span>{t.servers.tabPaste}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setTab('manual')}
+              >
+                <KeyRound size={14} aria-hidden="true" />
+                <span>{t.servers.tabManual}</span>
+              </button>
+            </div>
+          </div>
         ) : (
           <div className="server-list">
             {filteredProfiles.map((p) => {
@@ -447,6 +466,12 @@ export function ServersScreen({
                           ? t.servers.protocolBadge
                           : p.protocol}
                       </span>
+                      {p.configSha256 && (
+                        <span className="chip">
+                          <ShieldCheck size={12} aria-hidden="true" />
+                          <span>SHA-256 Verified</span>
+                        </span>
+                      )}
                       {p.loadPct != null && (
                         <span className="chip mono">
                           {t.servers.loadApiLabel}: {p.loadPct}%
@@ -1026,9 +1051,9 @@ export function ServersScreen({
         )}
 
         {importError != null && (
-          <div className="alert-error" role="alert">
-            {formatConfigError(importError, locale)}
-          </div>
+            <div className="alert-error" role="alert">
+              {formatConfigError(importError)}
+            </div>
         )}
         {importSuccess && <div className="alert-ok">{importSuccess}</div>}
 

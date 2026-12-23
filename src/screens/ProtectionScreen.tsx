@@ -15,7 +15,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 import { formatClockTime } from '../lib/formatters';
 import { isTauriRuntime, pickBlocklistFile, testDnsFilter } from '../lib/tauriBridge';
 import type {
@@ -36,7 +36,6 @@ import type {
 import { StatusPill } from '../components/StatusPill';
 
 interface ProtectionScreenProps {
-  locale: Locale;
   probe: UiServiceProbe | null;
   policy: ProtectionPolicy;
   onApplyPolicy: (policy: ProtectionPolicy) => Promise<void>;
@@ -65,7 +64,6 @@ interface ProtectionScreenProps {
 }
 
 export function ProtectionScreen({
-  locale,
   probe,
   policy,
   onApplyPolicy,
@@ -88,7 +86,7 @@ export function ProtectionScreen({
   onResetDnsFilterStats,
   onResetDnsFailOpen,
 }: ProtectionScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const [draft, setDraft] = useState<ProtectionPolicy>(policy);
   const [customDnsText, setCustomDnsText] = useState(policy.customDns.join(', '));
   const [dohUrl, setDohUrl] = useState(policy.dohTemplate ?? 'https://dns.quad9.net/dns-query');

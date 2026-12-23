@@ -106,7 +106,6 @@ Prebuilt Binaries License
 
 - **IBM Plex Sans** (`@fontsource/ibm-plex-sans`) — SIL Open Font License 1.1 (`OFL-1.1`)
 - **IBM Plex Mono** (`@fontsource/ibm-plex-mono`) — SIL Open Font License 1.1 (`OFL-1.1`)
-- **Noto Sans Bengali** (`@fontsource/noto-sans-bengali`) — SIL Open Font License 1.1 (`OFL-1.1`)
 
 ---
 

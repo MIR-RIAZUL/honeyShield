@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 import {
   exportRedactedDiagnostics,
   isTauriRuntime,
@@ -27,7 +27,6 @@ import type {
 import { StatusPill } from '../components/StatusPill';
 
 interface DiagnosticsScreenProps {
-  locale: Locale;
   probe: UiServiceProbe | null;
   probing: boolean;
   onRefresh: () => void;
@@ -50,7 +49,6 @@ function outcomeTone(outcome: CheckOutcome): 'safe' | 'warn' | 'danger' | 'neutr
 }
 
 export function DiagnosticsScreen({
-  locale,
   probe,
   probing,
   onRefresh,
@@ -58,7 +56,7 @@ export function DiagnosticsScreen({
   startingService,
   onEmergencyRestore,
 }: DiagnosticsScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const [copied, setCopied] = useState(false);
   const [runningLeak, setRunningLeak] = useState(false);
   const [leakReport, setLeakReport] = useState<LeakDiagnosticsReport | null>(null);

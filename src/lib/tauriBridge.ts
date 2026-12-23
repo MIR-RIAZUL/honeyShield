@@ -14,6 +14,7 @@ import type {
   LeakDiagnosticsReport,
   ManualConfigInput,
   MtuProbeResult,
+  ProfileIntegrityReport,
   ProfileMetadata,
   ProfileMetadataPatch,
   ProtectionPolicy,
@@ -43,6 +44,7 @@ export const EMPTY_USAGE_STATS: UsageStatsSnapshot = {
   totalTxBytes: 0,
   totalSessions: 0,
   totalConnectedSecs: 0,
+  lastSessionTickUnix: null,
   stabilityEvents: [],
   latencyHistory: [],
 };
@@ -708,4 +710,24 @@ export async function testDnsFilter(domain: string): Promise<DnsFilterTestResult
     matchedRule: null,
     detail: 'DNS filtering rules run live inside HoneyShieldService on Windows.',
   };
+}
+
+export async function verifyAllProfilesIntegrity(): Promise<ProfileIntegrityReport[]> {
+  if (isTauriRuntime()) {
+    return invoke<ProfileIntegrityReport[]>('verify_all_profiles_integrity');
+  }
+  return [];
+}
+
+export async function deleteAllProfiles(confirmed: boolean): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('Deleting local DPAPI profiles requires Windows Tauri runtime.');
+  }
+  return invoke<void>('delete_all_profiles', { confirmed });
+}
+
+export async function clearServiceLogs(): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('clear_service_logs');
+  }
 }

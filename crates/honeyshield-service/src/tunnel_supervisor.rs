@@ -2041,7 +2041,13 @@ fn supervisor_loop(
                         let status_probe = Arc::clone(&status);
                         let flight_flag = Arc::clone(&icmp_in_flight);
                         thread::spawn(move || {
-                            let p = probe_icmp_host(&target, 2, 900);
+                            let mut p = probe_icmp_host(&target, 5, 1500);
+                            if !p.reachable && target != "1.1.1.1" {
+                                let fallback = probe_icmp_host("1.1.1.1", 5, 1500);
+                                if fallback.reachable {
+                                    p = fallback;
+                                }
+                            }
                             if let Ok(mut g) = status_probe.lock() {
                                 g.tunnel_ping_ms = p.avg_ms;
                                 g.tunnel_jitter_ms = p.jitter_ms;

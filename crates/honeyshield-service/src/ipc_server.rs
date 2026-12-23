@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::tunnel_supervisor::{SupervisorCmd, TunnelSupervisor};
 use crate::wfp_cleanup::inspect_wfp_state;
-use crate::wireguard_nt::snapshot_logs;
+use crate::wireguard_nt::{clear_logs, snapshot_logs};
 
 pub const PIPE_SDDL: &str = "D:(D;;FA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;AU)";
 
@@ -317,6 +317,10 @@ pub fn dispatch_request(
             })
         }
         IpcRequest::GetLogs => IpcResponse::Logs(snapshot_logs()),
+        IpcRequest::ClearLogs => {
+            clear_logs();
+            IpcResponse::Logs(Vec::new())
+        }
         IpcRequest::GetSplitTunnelPolicy => {
             IpcResponse::SplitTunnelPolicy(supervisor.current_split_policy())
         }

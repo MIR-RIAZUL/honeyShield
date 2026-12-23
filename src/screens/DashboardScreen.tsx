@@ -5,10 +5,9 @@ import {
   Power,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Zap,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 import { formatEngineError } from '../i18n/errors';
 import {
   formatBytes,
@@ -27,7 +26,6 @@ import { SpeedChart } from '../components/SpeedChart';
 import { StatusPill } from '../components/StatusPill';
 
 interface DashboardScreenProps {
-  locale: Locale;
   probe: UiServiceProbe | null;
   probing: boolean;
   profiles: ProfileMetadata[];
@@ -53,7 +51,6 @@ interface DashboardScreenProps {
 }
 
 export function DashboardScreen({
-  locale,
   probe,
   probing,
   profiles,
@@ -77,7 +74,7 @@ export function DashboardScreen({
   onGoToServers,
   onEmergencyRestore,
 }: DashboardScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const reachable = probe?.serviceReachable ?? false;
   const st = probe?.status ?? null;
   const state = st?.state ?? 'disconnected';
@@ -145,9 +142,9 @@ export function DashboardScreen({
           <StatusPill tone={pill.tone} label={pill.label} />
         </div>
 
-        <p className="muted-text">
+        <p className="muted-text" aria-live="polite">
           {state === 'error' && st
-            ? formatEngineError(st.errorCode, st.phaseNote || st.note, locale)
+            ? formatEngineError(st.errorCode, st.phaseNote || st.note)
             : st?.phaseNote || st?.note || t.dashboard.noProfilesNotice}
         </p>
 
@@ -196,7 +193,7 @@ export function DashboardScreen({
             disabled={!reachable || profiles.length === 0 || isActive || actionBusy}
             onClick={onSmartConnect}
           >
-            <Sparkles size={15} aria-hidden="true" />
+            <Zap size={15} aria-hidden="true" />
             <span>{t.dashboard.smartConnectBtn}</span>
           </button>
 

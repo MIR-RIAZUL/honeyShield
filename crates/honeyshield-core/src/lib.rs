@@ -30,7 +30,10 @@ pub use icmp::{probe_icmp_host, probe_path_mtu, MtuProbeResult};
 pub use metrics::{
     preset_bundle, read_process_working_set_kb, SecurityPresetId, SecurityProfileBundle,
 };
-pub use profiles::{ProfileMetadata, ProfileMetadataPatch, ProfileStore};
+pub use profiles::{
+    ProfileIntegrityReport, ProfileIntegrityStatus, ProfileMetadata, ProfileMetadataPatch,
+    ProfileStore,
+};
 pub use redact::{
     redact_config_text, redact_endpoint, redact_ip, scrub_ipv4_literals, scrub_known_values,
 };

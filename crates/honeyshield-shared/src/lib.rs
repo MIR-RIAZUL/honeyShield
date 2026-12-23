@@ -383,6 +383,7 @@ pub enum IpcRequest {
     EmergencyRestore,
     Diagnostics,
     GetLogs,
+    ClearLogs,
     GetSplitTunnelPolicy,
     SetSplitTunnelPolicy {
         policy: SplitTunnelPolicy,

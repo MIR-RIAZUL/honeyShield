@@ -13,7 +13,6 @@
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.1.1",
     "@fontsource/ibm-plex-sans": "^5.1.1",
-    "@fontsource/noto-sans-bengali": "^5.1.1",
     "@tauri-apps/api": "^2.2.0",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.468.0",

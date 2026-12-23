@@ -151,6 +151,12 @@ pub fn snapshot_logs() -> Vec<ServiceLogEntry> {
         .unwrap_or_default()
 }
 
+pub fn clear_logs() {
+    if let Ok(mut guard) = ring().lock() {
+        guard.clear();
+    }
+}
+
 pub unsafe extern "system" fn driver_logger_callback(
     level: i32,
     _timestamp: u64,

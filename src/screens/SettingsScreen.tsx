@@ -1,16 +1,28 @@
-import { Accessibility, Bell, Cpu, Globe, Palette, Power } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { useState } from 'react';
+import {
+  Accessibility,
+  Bell,
+  Cpu,
+  Palette,
+  Power,
+  RefreshCw,
+  Shield,
+  Sliders,
+  Trash2,
+} from 'lucide-react';
+import { getDictionary } from '../i18n';
 import { isTauriRuntime } from '../lib/tauriBridge';
-import type { RuntimePerformanceMetrics } from '../types/ipc';
+import type { ProtectionPolicy, RuntimePerformanceMetrics, WifiPolicy } from '../types/ipc';
 
 export type ThemePreference = 'auto' | 'light' | 'dark';
 export type MotionPreference = 'system' | 'reduce';
+export type TextScalePreference = '100' | '115' | '130';
 
 interface SettingsScreenProps {
-  locale: Locale;
-  onChangeLocale: (loc: Locale) => void;
   theme: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
+  textScale: TextScalePreference;
+  onChangeTextScale: (scale: TextScalePreference) => void;
   motion: MotionPreference;
   onChangeMotion: (motion: MotionPreference) => void;
   launchAtLogin: boolean;
@@ -19,14 +31,21 @@ interface SettingsScreenProps {
   onToggleMinimizeToTray: (next: boolean) => void;
   desktopNotifications: boolean;
   onToggleNotifications: (next: boolean) => void;
+  protectionPolicy: ProtectionPolicy;
+  wifiPolicy: WifiPolicy;
+  onNavigateProtection: () => void;
+  onNavigateServers: () => void;
+  onClearStats: () => Promise<void>;
+  onClearLogs: () => Promise<void>;
+  onDeleteAllConfigs: () => Promise<void>;
   runtimeMetrics: RuntimePerformanceMetrics | null;
 }
 
 export function SettingsScreen({
-  locale,
-  onChangeLocale,
   theme,
   onChangeTheme,
+  textScale,
+  onChangeTextScale,
   motion,
   onChangeMotion,
   launchAtLogin,
@@ -35,10 +54,36 @@ export function SettingsScreen({
   onToggleMinimizeToTray,
   desktopNotifications,
   onToggleNotifications,
+  protectionPolicy,
+  wifiPolicy,
+  onNavigateProtection,
+  onNavigateServers,
+  onClearStats,
+  onClearLogs,
+  onDeleteAllConfigs,
   runtimeMetrics,
 }: SettingsScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const tauri = isTauriRuntime();
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [dataMsg, setDataMsg] = useState<string | null>(null);
+  const [dataErr, setDataErr] = useState<string | null>(null);
+  const [busyClear, setBusyClear] = useState(false);
+
+  const runClear = async (action: () => Promise<void>, successNote: string) => {
+    setDataMsg(null);
+    setDataErr(null);
+    setBusyClear(true);
+    try {
+      await action();
+      setDataMsg(successNote);
+      setConfirmDeleteAll(false);
+    } catch (err) {
+      setDataErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyClear(false);
+    }
+  };
 
   return (
     <section aria-labelledby="settings-heading" className="stack-md">
@@ -80,28 +125,23 @@ export function SettingsScreen({
         <div className="setting-row">
           <div>
             <h2 className="card-title">
-              <Globe size={16} aria-hidden="true" />
-              <span>{t.settings.languageLabel}</span>
+              <Accessibility size={16} aria-hidden="true" />
+              <span>{t.settings.textScaleLabel}</span>
             </h2>
-            <p className="muted-text">{t.settings.languageSection}</p>
+            <p className="muted-text">{t.settings.textScaleDesc}</p>
           </div>
-          <div className="segmented" role="group" aria-label={t.settings.languageLabel}>
-            <button
-              type="button"
-              className="segmented-btn"
-              aria-pressed={locale === 'en'}
-              onClick={() => onChangeLocale('en')}
-            >
-              {t.settings.langEn}
-            </button>
-            <button
-              type="button"
-              className="segmented-btn"
-              aria-pressed={locale === 'bn'}
-              onClick={() => onChangeLocale('bn')}
-            >
-              {t.settings.langBn}
-            </button>
+          <div className="segmented" role="group" aria-label={t.settings.textScaleLabel}>
+            {(['100', '115', '130'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                className="segmented-btn mono"
+                aria-pressed={textScale === s}
+                onClick={() => onChangeTextScale(s)}
+              >
+                {s}%
+              </button>
+            ))}
           </div>
         </div>
 
@@ -210,6 +250,126 @@ export function SettingsScreen({
             </button>
           </div>
         </div>
+      </article>
+
+      <article className="card stack-md">
+        <h2 className="card-title" style={{ margin: 0 }}>
+          <Sliders size={16} aria-hidden="true" />
+          <span>{t.settings.tunnelDefaultsTitle}</span>
+        </h2>
+
+        <dl className="kv-list">
+          <dt>{t.settings.autoConnectUnknownSummary}</dt>
+          <dd>{wifiPolicy.autoConnectUnknown ? t.common.yes : t.common.no}</dd>
+          <dt>{t.settings.autoConnectUnsecuredSummary}</dt>
+          <dd>{wifiPolicy.autoConnectUnsecured ? t.common.yes : t.common.no}</dd>
+          <dt>{t.settings.dnsModeSummaryLabel}</dt>
+          <dd className="mono">
+            {protectionPolicy.dnsMode}
+            {protectionPolicy.customDns.length > 0
+              ? ` (${protectionPolicy.customDns.join(', ')})`
+              : ''}
+          </dd>
+        </dl>
+
+        <p className="muted-text">{t.settings.mtuKeepaliveNote}</p>
+
+        <div className="btn-row">
+          <button type="button" className="btn" onClick={onNavigateProtection}>
+            <Shield size={14} aria-hidden="true" />
+            <span>{t.settings.openProtectionBtn}</span>
+          </button>
+          <button type="button" className="btn" onClick={onNavigateServers}>
+            <Sliders size={14} aria-hidden="true" />
+            <span>{t.settings.openServersBtn}</span>
+          </button>
+        </div>
+      </article>
+
+      <article className="card">
+        <h2 className="card-title">
+          <RefreshCw size={16} aria-hidden="true" />
+          <span>{t.settings.updatesTitle}</span>
+        </h2>
+        <p className="muted-text">{t.settings.updatesBody}</p>
+      </article>
+
+      <article className="card stack-md">
+        <div>
+          <h2 className="card-title" style={{ marginBottom: '2px' }}>
+            <Trash2 size={16} aria-hidden="true" />
+            <span>{t.settings.dataClearTitle}</span>
+          </h2>
+          <p className="muted-text">{t.settings.dataClearDesc}</p>
+        </div>
+
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn"
+            disabled={!tauri || busyClear}
+            onClick={() => void runClear(onClearStats, 'Usage and latency statistics cleared.')}
+          >
+            <span>{t.settings.clearStatsBtn}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={!tauri || busyClear}
+            onClick={() => void runClear(onClearLogs, 'Local service and DNS logs cleared.')}
+          >
+            <span>{t.settings.clearLogsBtn}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={!tauri || busyClear}
+            onClick={() => {
+              setDataMsg(null);
+              setDataErr(null);
+              setConfirmDeleteAll(true);
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            <span>{t.settings.deleteAllConfigsBtn}</span>
+          </button>
+        </div>
+
+        {confirmDeleteAll && (
+          <div className="warning-box stack-md" role="alertdialog" aria-label={t.settings.deleteAllConfigsBtn}>
+            <p className="muted-text" style={{ color: 'var(--ink-primary)' }}>
+              {t.settings.deleteAllConfirmPrompt}
+            </p>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busyClear}
+                onClick={() =>
+                  void runClear(onDeleteAllConfigs, 'Deleted all stored WireGuard profiles.')
+                }
+              >
+                <span>{t.settings.confirmDeleteAllBtn}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setConfirmDeleteAll(false)}
+              >
+                <span>{t.common.cancel}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {dataMsg && <div className="alert-ok">{dataMsg}</div>}
+        {dataErr && (
+          <div className="alert-error" role="alert">
+            {dataErr}
+          </div>
+        )}
       </article>
 
       <article className="card">

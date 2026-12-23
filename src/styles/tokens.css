@@ -1,5 +1,5 @@
 :root {
-  --font-sans: 'IBM Plex Sans', 'Noto Sans Bengali', system-ui, -apple-system, sans-serif;
+  --font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
 
   --radius-sm: 6px;
@@ -8,7 +8,7 @@
 
   --transition-fast: 140ms ease;
 
-  /* Light Mode — Warm Archival Paper + Deep Ink + Burnished Honey Ochre */
+  /* Light Mode — Warm Archival Paper + Deep Ink + Burnished Honey Ochre (WCAG AA >= 4.5:1) */
   --bg-canvas: #f6f3ec;
   --bg-rail: #ece7dc;
   --bg-surface: #fdfbf7;
@@ -20,7 +20,7 @@
 
   --ink-primary: #151b22;
   --ink-secondary: #48525e;
-  --ink-muted: #656e79;
+  --ink-muted: #505863;
 
   --accent: #a64b07;
   --accent-hover: #8a3c04;
@@ -29,7 +29,7 @@
 
   --status-safe: #1d6b4d;
   --status-safe-soft: #e3f2eb;
-  --status-warn: #945808;
+  --status-warn: #7d4905;
   --status-warn-soft: #faefd9;
   --status-danger: #ad2424;
   --status-danger-soft: #fbe8e8;
@@ -38,7 +38,7 @@
 }
 
 [data-theme='dark'] {
-  /* Dark Mode — Calm Deep Ink + Warm Parchment Ink + Honey Amber */
+  /* Dark Mode — Calm Deep Ink + Warm Parchment Ink + Honey Amber (WCAG AA >= 4.5:1) */
   --bg-canvas: #101419;
   --bg-rail: #0c1014;
   --bg-surface: #171d24;
@@ -50,7 +50,7 @@
 
   --ink-primary: #ede9df;
   --ink-secondary: #aeb7c2;
-  --ink-muted: #828d99;
+  --ink-muted: #9aa5b2;
 
   --accent: #d98a2b;
   --accent-hover: #e49b42;
@@ -61,10 +61,18 @@
   --status-safe-soft: #132a21;
   --status-warn: #e09c3e;
   --status-warn-soft: #2b2113;
-  --status-danger: #e26464;
+  --status-danger: #ea7a7a;
   --status-danger-soft: #2d1618;
 
   --focus-ring: #e49b42;
+}
+
+html[data-text-scale='115'] {
+  font-size: 18.4px;
+}
+
+html[data-text-scale='130'] {
+  font-size: 20.8px;
 }
 
 @media (prefers-reduced-motion: reduce) {

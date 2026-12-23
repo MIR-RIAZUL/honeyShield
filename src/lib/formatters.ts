@@ -11,19 +11,23 @@ export function formatSpeed(bps: number): string {
   return `${formatBytes(bps)}/s`;
 }
 
-export function formatDuration(sinceUnix: number | null, nowUnix: number): string {
-  if (!sinceUnix || nowUnix < sinceUnix) return '00:00:00';
-  const total = Math.floor(nowUnix - sinceUnix);
+export function formatElapsedSeconds(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '00:00:00';
+  const total = Math.floor(totalSeconds);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
 }
 
+export function formatDuration(sinceUnix: number | null, nowUnix: number): string {
+  if (!sinceUnix || nowUnix < sinceUnix) return '00:00:00';
+  return formatElapsedSeconds(nowUnix - sinceUnix);
+}
+
 export function formatTimeAgo(unixTs: number | null, nowUnix: number): string | null {
   if (!unixTs || nowUnix < unixTs) return null;
   const delta = Math.floor(nowUnix - unixTs);
-  if (delta < 5) return `${delta}s`;
   if (delta < 60) return `${delta}s`;
   const mins = Math.floor(delta / 60);
   if (mins < 60) return `${mins}m ${delta % 60}s`;

@@ -8,14 +8,18 @@ import {
   RotateCcw,
   Terminal,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
-import { formatBytes, formatDuration, formatSpeed, formatTimeAgo } from '../lib/formatters';
+import { getDictionary } from '../i18n';
+import {
+  formatBytes,
+  formatElapsedSeconds,
+  formatSpeed,
+  formatTimeAgo,
+} from '../lib/formatters';
 import { exportUsageCsvFile, isTauriRuntime } from '../lib/tauriBridge';
 import type { ThroughputSample, UiServiceProbe, UsageStatsSnapshot } from '../types/ipc';
 import { LatencyChart, LossChart, SpeedChart } from '../components/SpeedChart';
 
 interface StatisticsScreenProps {
-  locale: Locale;
   probe: UiServiceProbe | null;
   samples: ThroughputSample[];
   usageStats: UsageStatsSnapshot;
@@ -24,14 +28,13 @@ interface StatisticsScreenProps {
 }
 
 export function StatisticsScreen({
-  locale,
   probe,
   samples,
   usageStats,
   nowUnix,
   onResetStats,
 }: StatisticsScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusErr, setStatusErr] = useState<string | null>(null);
 
@@ -145,11 +148,10 @@ export function StatisticsScreen({
           <p className="muted-text mono">
             {t.statistics.sessionsCountLabel}: {usageStats.totalSessions} ·{' '}
             {t.statistics.connectedTimeLabel}:{' '}
-            {formatDuration(
-              0,
+            {formatElapsedSeconds(
               usageStats.totalConnectedSecs +
-                (st?.state === 'connected' && st.connectedSinceUnix
-                  ? Math.max(0, nowUnix - st.connectedSinceUnix)
+                (st?.state === 'connected' && usageStats.lastSessionTickUnix
+                  ? Math.max(0, Math.min(5, nowUnix - usageStats.lastSessionTickUnix))
                   : 0),
             )}
           </p>

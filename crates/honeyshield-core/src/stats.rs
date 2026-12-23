@@ -151,6 +151,7 @@ impl UsageStatsStore {
     pub fn record_active_sample(
         &self,
         session_key: &str,
+        connected_since_unix: Option<u64>,
         rx_bytes: u64,
         tx_bytes: u64,
         ping_ms: Option<f64>,
@@ -180,6 +181,13 @@ impl UsageStatsStore {
             snap.total_rx_bytes = snap.total_rx_bytes.saturating_add(rx_bytes);
             snap.total_tx_bytes = snap.total_tx_bytes.saturating_add(tx_bytes);
             snap.total_sessions = snap.total_sessions.saturating_add(1);
+            if let Some(cs) = connected_since_unix {
+                if now > cs {
+                    let initial_dt = now.saturating_sub(cs).min(60);
+                    snap.total_connected_secs =
+                        snap.total_connected_secs.saturating_add(initial_dt);
+                }
+            }
         }
 
         snap.last_session_rx = rx_bytes;
@@ -336,27 +344,55 @@ mod tests {
     fn accumulates_session_and_daily_deltas_without_double_counting() {
         let path = std::env::temp_dir().join(format!("hs-stats-{}.json", Uuid::new_v4()));
         let store = UsageStatsStore::new(path.clone()).expect("init stats store");
+        let ten_secs_ago = now_unix_secs().saturating_sub(10);
 
         let s1 = store
-            .record_active_sample("sess-1", 1000, 400, Some(42.5), Some(3.1), Some(0.0))
+            .record_active_sample(
+                "sess-1",
+                Some(ten_secs_ago),
+                1000,
+                400,
+                Some(42.5),
+                Some(3.1),
+                Some(0.0),
+            )
             .expect("tick 1");
         assert_eq!(s1.today_rx_bytes, 1000);
         assert_eq!(s1.total_tx_bytes, 400);
         assert_eq!(s1.total_sessions, 1);
+        assert!(s1.total_connected_secs >= 9);
 
         let s2 = store
-            .record_active_sample("sess-1", 1800, 650, Some(45.0), Some(2.4), Some(0.0))
+            .record_active_sample(
+                "sess-1",
+                Some(ten_secs_ago),
+                1800,
+                650,
+                Some(45.0),
+                Some(2.4),
+                Some(0.0),
+            )
             .expect("tick 2");
         assert_eq!(s2.today_rx_bytes, 1800);
         assert_eq!(s2.total_tx_bytes, 650);
         assert_eq!(s2.total_sessions, 1);
 
+        let five_secs_ago = now_unix_secs().saturating_sub(5);
         let s3 = store
-            .record_active_sample("sess-2", 500, 200, Some(39.0), Some(1.8), Some(0.0))
+            .record_active_sample(
+                "sess-2",
+                Some(five_secs_ago),
+                500,
+                200,
+                Some(39.0),
+                Some(1.8),
+                Some(0.0),
+            )
             .expect("sess 2");
         assert_eq!(s3.today_rx_bytes, 2300);
         assert_eq!(s3.total_tx_bytes, 850);
         assert_eq!(s3.total_sessions, 2);
+        assert!(s3.total_connected_secs >= 14);
 
         let _ = store.record_stability_event(
             StabilityEventKind::Dropped,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { getDictionary, type Locale } from './i18n';
+import { getDictionary } from './i18n';
 import {
   EMPTY_DNS_FILTER_STATE,
   EMPTY_SPLIT_POLICY,
@@ -8,8 +8,10 @@ import {
   applySecurityPreset,
   checkPublicIp,
   clearDnsFilterLog,
+  clearServiceLogs,
   clearUsageStats,
   connectProfile,
+  deleteAllProfiles,
   disconnectTunnel,
   emergencyRestore,
   ensureServiceRunning,
@@ -58,6 +60,7 @@ import type {
   WifiNetworkSnapshot,
   WifiPolicy,
 } from './types/ipc';
+import { OnboardingBanner } from './components/OnboardingBanner';
 import { SCREEN_ORDER, Sidebar, type ScreenId } from './components/Sidebar';
 import { StatusPill } from './components/StatusPill';
 import { DashboardScreen } from './screens/DashboardScreen';
@@ -68,10 +71,12 @@ import { SplitTunnelScreen } from './screens/SplitTunnelScreen';
 import {
   SettingsScreen,
   type MotionPreference,
+  type TextScalePreference,
   type ThemePreference,
 } from './screens/SettingsScreen';
 import { DiagnosticsScreen } from './screens/DiagnosticsScreen';
 import { HelpScreen } from './screens/HelpScreen';
+import { TrustScreen } from './screens/TrustScreen';
 
 function readInitialQueryParam(key: string): string | null {
   if (typeof window === 'undefined') return null;
@@ -92,13 +97,6 @@ export function App() {
     return q && SCREEN_ORDER.includes(q) ? q : 'dashboard';
   });
 
-  const [locale, setLocale] = useState<Locale>(() => {
-    const q = readInitialQueryParam('lang');
-    if (q === 'bn' || q === 'en') return q;
-    const saved = typeof window !== 'undefined' ? localStorage.getItem('hs_locale') : null;
-    return saved === 'bn' ? 'bn' : 'en';
-  });
-
   const [theme, setTheme] = useState<ThemePreference>(() => {
     const q = readInitialQueryParam('theme');
     if (q === 'light' || q === 'dark' || q === 'auto') return q;
@@ -107,9 +105,21 @@ export function App() {
     return 'auto';
   });
 
+  const [textScale, setTextScale] = useState<TextScalePreference>(() => {
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('hs_text_scale') : null;
+    return saved === '115' || saved === '130' ? saved : '100';
+  });
+
   const [motion, setMotion] = useState<MotionPreference>(() => {
     const saved = typeof window !== 'undefined' ? localStorage.getItem('hs_motion') : null;
     return saved === 'reduce' ? 'reduce' : 'system';
+  });
+
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
+    const q = readInitialQueryParam('onboarding');
+    if (q === '1') return true;
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('hs_onboarding_done') : null;
+    return saved !== 'true';
   });
 
   const [probe, setProbe] = useState<UiServiceProbe | null>(null);
@@ -181,12 +191,16 @@ export function App() {
   const notifyNetworkChangesRef = useRef<boolean>(wifiPolicy.notifyNetworkChanges);
   notifyNetworkChangesRef.current = wifiPolicy.notifyNetworkChanges;
 
-  const t = getDictionary(locale);
+  const t = getDictionary();
 
   const refreshProfiles = useCallback(async () => {
     try {
       const list = await listProfiles();
       setProfiles(list);
+      if (list.length > 0 && readInitialQueryParam('onboarding') !== '1') {
+        localStorage.setItem('hs_onboarding_done', 'true');
+        setShowOnboarding(false);
+      }
       setSelectedProfileId((prev) => {
         if (prev && list.some((p) => p.id === prev)) return prev;
         return list[0]?.id ?? '';
@@ -360,6 +374,19 @@ export function App() {
     setUsageStats(cleared);
   };
 
+  const handleClearAllLogs = async () => {
+    await Promise.all([clearServiceLogs(), clearDnsFilterLog().then(setDnsFilterState)]);
+    await refreshProbe();
+  };
+
+  const handleDeleteAllConfigs = async () => {
+    await deleteAllProfiles(true);
+    setProfiles([]);
+    setSelectedProfileId('');
+    setSmartScores([]);
+    await refreshProfiles();
+  };
+
   const handleApplySplitPolicy = async (next: SplitTunnelPolicy) => {
     setSplitError(null);
     setSplitSuccess(null);
@@ -430,14 +457,17 @@ export function App() {
     }
   };
 
-  // Sync selected profile ID for the system tray "Connect Selected" menu item.
+  const handleDismissOnboarding = () => {
+    localStorage.setItem('hs_onboarding_done', 'true');
+    setShowOnboarding(false);
+  };
+
   useEffect(() => {
     if (selectedProfileId) {
       void setSelectedProfileForTray(selectedProfileId).catch(() => {});
     }
   }, [selectedProfileId]);
 
-  // Refresh diagnostics/stats/logs promptly on tab change and update Settings metrics.
   useEffect(() => {
     void refreshProbe();
     if (screen === 'protection') {
@@ -450,7 +480,6 @@ export function App() {
     }
   }, [screen, probe?.diagnostics?.servicePid, refreshProbe]);
 
-  // Listen to Tauri tray actions + browser visibility changes for instant updates with zero busy polling.
   useEffect(() => {
     const onVisible = () => {
       if (!document.hidden) {
@@ -476,7 +505,6 @@ export function App() {
     };
   }, [refreshProbe, refreshWifi]);
 
-  // Adaptive polling: 1s while tunnel active/connecting, 4s visible idle, paused when hidden & disconnected.
   useEffect(() => {
     const st = probe?.status?.state;
     const isActive = st === 'connected' || st === 'connecting' || st === 'reconnecting';
@@ -489,7 +517,6 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [probe?.status?.state, refreshProbe]);
 
-  // Periodic Wi-Fi state guard check (every 10s, zero busy polling).
   useEffect(() => {
     const timer = window.setInterval(() => {
       void refreshWifi();
@@ -498,9 +525,8 @@ export function App() {
   }, [refreshWifi]);
 
   useEffect(() => {
-    localStorage.setItem('hs_locale', locale);
-    document.documentElement.lang = locale;
-  }, [locale]);
+    document.documentElement.lang = 'en';
+  }, []);
 
   useEffect(() => {
     localStorage.setItem('hs_theme', theme);
@@ -514,6 +540,15 @@ export function App() {
       return () => mq.removeEventListener('change', apply);
     }
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('hs_text_scale', textScale);
+    if (textScale === '100') {
+      document.documentElement.removeAttribute('data-text-scale');
+    } else {
+      document.documentElement.setAttribute('data-text-scale', textScale);
+    }
+  }, [textScale]);
 
   useEffect(() => {
     localStorage.setItem('hs_motion', motion);
@@ -586,7 +621,6 @@ export function App() {
     }
   }, [refreshProbe, refreshProfiles]);
 
-  // Opt-in Wi-Fi auto-connect when entering an unknown/unsecured Wi-Fi network.
   useEffect(() => {
     const curState = probe?.status?.state;
     if (
@@ -603,7 +637,7 @@ export function App() {
     }
   }, [wifiStatus, probe?.status?.state, probe?.serviceReachable, profiles.length, actionBusy, handleSmartConnect]);
 
-  // Keyboard shortcuts: Ctrl+1..7, Ctrl+Q, Ctrl+K, Ctrl+R, Ctrl+Shift+E.
+  // Keyboard shortcuts: Ctrl+1..9, Ctrl+Q, Ctrl+K, Ctrl+R, Ctrl+Shift+E.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'e') {
@@ -684,7 +718,7 @@ export function App() {
       </a>
 
       <div className="app-shell">
-        <Sidebar activeScreen={screen} onSelectScreen={setScreen} locale={locale} />
+        <Sidebar activeScreen={screen} onSelectScreen={setScreen} />
 
         <div className="main-column">
           <header className="topbar">
@@ -708,25 +742,6 @@ export function App() {
             </div>
 
             <div className="topbar-controls">
-              <div className="segmented" role="group" aria-label={t.header.languageQuickToggle}>
-                <button
-                  type="button"
-                  className="segmented-btn"
-                  aria-pressed={locale === 'en'}
-                  onClick={() => setLocale('en')}
-                >
-                  EN
-                </button>
-                <button
-                  type="button"
-                  className="segmented-btn"
-                  aria-pressed={locale === 'bn'}
-                  onClick={() => setLocale('bn')}
-                >
-                  বাংলা
-                </button>
-              </div>
-
               <div className="segmented" role="group" aria-label={t.header.themeQuickToggle}>
                 <button
                   type="button"
@@ -736,7 +751,7 @@ export function App() {
                   }
                   onClick={() => setTheme('light')}
                 >
-                  {t.settings.themeLight.split(' ')[0]}
+                  Light
                 </button>
                 <button
                   type="button"
@@ -746,13 +761,23 @@ export function App() {
                   }
                   onClick={() => setTheme('dark')}
                 >
-                  {t.settings.themeDark.split(' ')[0]}
+                  Dark
                 </button>
               </div>
             </div>
           </header>
 
           <main id="main-content" className="main-content" tabIndex={-1}>
+            {showOnboarding && screen === 'dashboard' && (
+              <div style={{ marginBottom: '16px' }}>
+                <OnboardingBanner
+                  onImportConfig={() => setScreen('servers')}
+                  onOpenSelfHostGuide={() => setScreen('help')}
+                  onDismiss={handleDismissOnboarding}
+                />
+              </div>
+            )}
+
             {wifiPolicy.warnUnsecured &&
               wifiStatus?.connected &&
               (wifiStatus.classification === 'unsecured' ||
@@ -788,7 +813,6 @@ export function App() {
 
             {screen === 'dashboard' && (
               <DashboardScreen
-                locale={locale}
                 probe={probe}
                 probing={probing}
                 profiles={profiles}
@@ -815,7 +839,6 @@ export function App() {
             )}
             {screen === 'servers' && (
               <ServersScreen
-                locale={locale}
                 profiles={profiles}
                 selectedProfileId={selectedProfileId}
                 serviceReachable={probe?.serviceReachable ?? false}
@@ -828,7 +851,6 @@ export function App() {
             )}
             {screen === 'statistics' && (
               <StatisticsScreen
-                locale={locale}
                 probe={probe}
                 samples={samples}
                 usageStats={usageStats}
@@ -838,7 +860,6 @@ export function App() {
             )}
             {screen === 'protection' && (
               <ProtectionScreen
-                locale={locale}
                 probe={probe}
                 policy={policy}
                 onApplyPolicy={handleApplyPolicy}
@@ -864,7 +885,6 @@ export function App() {
             )}
             {screen === 'split' && (
               <SplitTunnelScreen
-                locale={locale}
                 probe={probe}
                 protectionPolicy={policy}
                 splitPolicy={splitPolicy}
@@ -877,10 +897,10 @@ export function App() {
             )}
             {screen === 'settings' && (
               <SettingsScreen
-                locale={locale}
-                onChangeLocale={setLocale}
                 theme={theme}
                 onChangeTheme={setTheme}
+                textScale={textScale}
+                onChangeTextScale={setTextScale}
                 motion={motion}
                 onChangeMotion={setMotion}
                 launchAtLogin={launchAtLogin}
@@ -889,12 +909,18 @@ export function App() {
                 onToggleMinimizeToTray={handleToggleMinimizeToTray}
                 desktopNotifications={desktopNotifications}
                 onToggleNotifications={handleToggleNotifications}
+                protectionPolicy={policy}
+                wifiPolicy={wifiPolicy}
+                onNavigateProtection={() => setScreen('protection')}
+                onNavigateServers={() => setScreen('servers')}
+                onClearStats={handleResetStats}
+                onClearLogs={handleClearAllLogs}
+                onDeleteAllConfigs={handleDeleteAllConfigs}
                 runtimeMetrics={runtimeMetrics}
               />
             )}
             {screen === 'diagnostics' && (
               <DiagnosticsScreen
-                locale={locale}
                 probe={probe}
                 probing={probing}
                 onRefresh={() => void refreshProbe()}
@@ -903,7 +929,16 @@ export function App() {
                 onEmergencyRestore={handleEmergencyRestore}
               />
             )}
-            {screen === 'help' && <HelpScreen locale={locale} />}
+            {screen === 'help' && (
+              <HelpScreen
+                onReopenOnboarding={() => {
+                  localStorage.removeItem('hs_onboarding_done');
+                  setShowOnboarding(true);
+                  setScreen('dashboard');
+                }}
+              />
+            )}
+            {screen === 'trust' && <TrustScreen probe={probe} />}
           </main>
         </div>
       </div>

@@ -1,6 +1,7 @@
 import {
   Activity,
   BarChart3,
+  FileCheck2,
   GitBranch,
   HelpCircle,
   LayoutDashboard,
@@ -10,7 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { KeyboardEvent } from 'react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 
 export type ScreenId =
   | 'dashboard'
@@ -20,7 +21,8 @@ export type ScreenId =
   | 'settings'
   | 'diagnostics'
   | 'help'
-  | 'split';
+  | 'split'
+  | 'trust';
 
 export const SCREEN_ORDER: ScreenId[] = [
   'dashboard',
@@ -31,16 +33,16 @@ export const SCREEN_ORDER: ScreenId[] = [
   'diagnostics',
   'help',
   'split',
+  'trust',
 ];
 
 interface SidebarProps {
   activeScreen: ScreenId;
   onSelectScreen: (id: ScreenId) => void;
-  locale: Locale;
 }
 
-export function Sidebar({ activeScreen, onSelectScreen, locale }: SidebarProps) {
-  const t = getDictionary(locale);
+export function Sidebar({ activeScreen, onSelectScreen }: SidebarProps) {
+  const t = getDictionary();
 
   const items: { id: ScreenId; label: string; icon: typeof LayoutDashboard; shortcut: string }[] = [
     { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard, shortcut: '1' },
@@ -51,6 +53,7 @@ export function Sidebar({ activeScreen, onSelectScreen, locale }: SidebarProps) 
     { id: 'diagnostics', label: t.nav.diagnostics, icon: Activity, shortcut: '6' },
     { id: 'help', label: t.nav.help, icon: HelpCircle, shortcut: '7' },
     { id: 'split', label: t.nav.split, icon: GitBranch, shortcut: '8' },
+    { id: 'trust', label: t.nav.trust, icon: FileCheck2, shortcut: '9' },
   ];
 
   const handleNavKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {

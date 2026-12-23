@@ -16,10 +16,10 @@ use honeyshield_core::{
     parse_config_summary, preset_bundle, probe_icmp_host, probe_path_mtu, probe_wifi_state,
     rank_smart_connect, read_process_working_set_kb, BuiltInBlocklistFeed, ConfigSummary,
     ConfigValidationError, DnsFilterDecision, DnsFilterMatcher, DnsFilterStore, InstalledAppInfo,
-    MtuProbeResult, ProfileMetadata, ProfileMetadataPatch, ProfileStore, SecurityPresetId,
-    SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore, SplitConflictWarning,
-    SplitTunnelStore, StabilityEventKind, UsageStatsSnapshot, UsageStatsStore, WifiNetworkSnapshot,
-    WifiPolicy, WifiPolicyStore, BUILT_IN_FEEDS,
+    MtuProbeResult, ProfileIntegrityReport, ProfileMetadata, ProfileMetadataPatch, ProfileStore,
+    SecurityPresetId, SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore,
+    SplitConflictWarning, SplitTunnelStore, StabilityEventKind, UsageStatsSnapshot,
+    UsageStatsStore, WifiNetworkSnapshot, WifiPolicy, WifiPolicyStore, BUILT_IN_FEEDS,
 };
 use honeyshield_shared::{
     ConnectionState, CustomBlocklistSource, DiagnosticsSnapshot, DnsBlocklistChunkEntry,
@@ -191,6 +191,7 @@ fn update_stability_and_stats(
             );
             if let Ok(updated) = store.record_active_sample(
                 &sess_key,
+                st.connected_since_unix,
                 st.rx_bytes,
                 st.tx_bytes,
                 st.tunnel_ping_ms,
@@ -453,6 +454,45 @@ async fn delete_profile(id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn verify_all_profiles_integrity() -> Result<Vec<ProfileIntegrityReport>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        ProfileStore::default_user_store()?.verify_all_integrity()
+    })
+    .await
+    .map_err(|e| format!("Integrity check task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_all_profiles(confirmed: bool) -> Result<(), String> {
+    if !confirmed {
+        return Err("Deleting all profiles requires explicit confirmation.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(IpcResponse::Status(st)) = pipe_client::send_ipc_request(&IpcRequest::GetStatus) {
+            if st.state != ConnectionState::Disconnected {
+                return Err(
+                    "Disconnect the active VPN tunnel before deleting all stored profiles."
+                        .to_string(),
+                );
+            }
+        }
+        ProfileStore::default_user_store()?.delete_all()
+    })
+    .await
+    .map_err(|e| format!("Delete all task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_service_logs() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _ = pipe_client::send_ipc_request(&IpcRequest::ClearLogs);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Clear logs failed: {e}"))?
+}
+
+#[tauri::command]
 fn export_profile_confirmed(id: String, confirmed: bool) -> Result<String, String> {
     if !confirmed {
         return Err("Export requires explicit confirmation.".to_string());
@@ -473,7 +513,7 @@ async fn probe_profile(id: String) -> Result<ProfileMetadata, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = ProfileStore::default_user_store()?;
         let (host, _port) = store.extract_primary_endpoint(&id)?;
-        let res: PingProbeResult = probe_icmp_host(&host, 4, 900);
+        let res: PingProbeResult = probe_icmp_host(&host, 5, 1200);
         store.record_probe(&id, res.avg_ms, res.jitter_ms, res.loss_pct)
     })
     .await
@@ -1183,6 +1223,9 @@ fn main() {
             update_profile_metadata,
             set_profile_favorite,
             delete_profile,
+            verify_all_profiles_integrity,
+            delete_all_profiles,
+            clear_service_logs,
             export_profile_confirmed,
             probe_profile,
             auto_probe_mtu,

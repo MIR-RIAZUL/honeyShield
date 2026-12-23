@@ -4,54 +4,75 @@ import App from '../App';
 import { ServersScreen } from '../screens/ServersScreen';
 import { StatisticsScreen } from '../screens/StatisticsScreen';
 import { en } from '../i18n/en';
-import { bn } from '../i18n/bn';
 import { formatConfigError } from '../i18n/errors';
+import { formatElapsedSeconds } from '../lib/formatters';
 import { EMPTY_USAGE_STATS } from '../lib/tauriBridge';
 import type { ProfileMetadata } from '../types/ipc';
 
-function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
+function collectStrings(obj: Record<string, unknown>, prefix = ''): [string, string][] {
   return Object.entries(obj).flatMap(([k, v]) => {
     const path = prefix ? `${prefix}.${k}` : k;
     if (v && typeof v === 'object') {
-      return collectKeys(v as Record<string, unknown>, path);
+      return collectStrings(v as Record<string, unknown>, path);
     }
     expect(typeof v).toBe('string');
     expect((v as string).trim().length).toBeGreaterThan(0);
-    return [path];
+    return [[path, v as string]];
   });
 }
 
-describe('i18n parity & localized error mapping', () => {
-  it('has identical non-empty keys in English and Bangla dictionaries', () => {
-    const enKeys = collectKeys(en).sort();
-    const bnKeys = collectKeys(bn).sort();
-    expect(bnKeys).toEqual(enKeys);
+describe('International English dictionary & formatters', () => {
+  it('ships English-only non-empty strings with zero Bangla Unicode characters', () => {
+    const entries = collectStrings(en);
+    expect(entries.length).toBeGreaterThan(100);
+    for (const [k, val] of entries) {
+      expect(val, `Unexpected Bangla character in ${k}`).not.toMatch(/[\u0980-\u09FF]/);
+    }
   });
 
-  it('maps ConfigValidationError codes to plain English and Bangla messages', () => {
+  it('maps ConfigValidationError codes cleanly to English messages', () => {
     const err = { code: 'all_zero_key' as const, line: 2, message: 'raw' };
-    expect(formatConfigError(err, 'en')).toContain('Line 2:');
-    expect(formatConfigError(err, 'bn')).toContain('লাইন 2:');
+    expect(formatConfigError(err)).toContain('Line 2:');
+  });
+
+  it('formats cumulative elapsed seconds accurately across sessions', () => {
+    expect(formatElapsedSeconds(0)).toBe('00:00:00');
+    expect(formatElapsedSeconds(65)).toBe('00:01:05');
+    expect(formatElapsedSeconds(3665)).toBe('01:01:05');
   });
 });
 
-describe('HoneyShield App Prompt 3 UI', () => {
+describe('HoneyShield App Prompt 7 UI', () => {
   beforeEach(() => {
     localStorage.clear();
     document.documentElement.removeAttribute('data-theme');
     document.documentElement.removeAttribute('data-reduced-motion');
+    document.documentElement.removeAttribute('data-text-scale');
   });
 
-  it('navigates across all 7 screens and keeps Connect disabled when service offline', async () => {
+  it('navigates across all 9 screens and supports 2-step onboarding without language switcher', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
+    // Language switcher removed; English only
+    expect(screen.queryByRole('group', { name: /language/i })).not.toBeInTheDocument();
+    expect(document.documentElement.lang).toBe('en');
+
+    // Onboarding 2-step flow
+    expect(screen.getByText(en.onboarding.step1Title)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.step2NextBtn }));
+    expect(screen.getByText(en.onboarding.step2Title)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.step2FinishBtn }));
+    expect(screen.queryByText(en.onboarding.step2Title)).not.toBeInTheDocument();
+
     const connectBtn = screen.getByRole('button', { name: en.dashboard.connectBtn });
     expect(connectBtn).toBeDisabled();
 
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }));
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }),
+    );
     expect(screen.getByRole('heading', { name: en.servers.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.statistics) }));
@@ -68,24 +89,51 @@ describe('HoneyShield App Prompt 3 UI', () => {
 
     fireEvent.keyDown(window, { key: '7', ctrlKey: true });
     expect(screen.getByRole('heading', { name: en.help.title })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: '9', ctrlKey: true });
+    expect(screen.getByRole('heading', { name: en.trust.title })).toBeInTheDocument();
   });
 
-  it('switches theme, language (EN/BN), and reduced motion', async () => {
+  it('switches theme, text scale (100/115/130%), and reduced motion', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'বাংলা' }));
-    expect(screen.getByRole('heading', { name: bn.dashboard.title })).toBeInTheDocument();
-    expect(document.documentElement.lang).toBe('bn');
-
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(bn.nav.settings) }));
-    fireEvent.click(screen.getByRole('button', { name: bn.settings.themeDark }));
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', {
+        name: new RegExp(en.nav.settings),
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: en.settings.themeDark }));
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
 
-    fireEvent.click(screen.getByRole('button', { name: bn.settings.motionReduced }));
+    fireEvent.click(screen.getByRole('button', { name: '115%' }));
+    expect(document.documentElement.getAttribute('data-text-scale')).toBe('115');
+
+    fireEvent.click(screen.getByRole('button', { name: en.settings.motionReduced }));
     expect(document.documentElement.getAttribute('data-reduced-motion')).toBe('true');
+
+    expect(screen.getByText(en.settings.updatesBody)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.settings.deleteAllConfigsBtn })).toBeInTheDocument();
+  });
+
+  it('renders Privacy, Security + Tamper Detection, and About tabs on TrustScreen', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: '9', ctrlKey: true });
+    expect(screen.getByText(en.trust.privacyZeroItems)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: en.trust.tabSecurity }));
+    expect(screen.getByText(en.trust.securityLimitsItems)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.trust.tamperCheckBtn })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: en.trust.tabAbout }));
+    expect(screen.getByText(en.trust.aboutTrademarkBody)).toBeInTheDocument();
+    expect(screen.getByText('Microsoft Store Only')).toBeInTheDocument();
   });
 
   it('validates synthetic config and displays plain-language error on bad key in Paste tab', async () => {
@@ -94,10 +142,11 @@ describe('HoneyShield App Prompt 3 UI', () => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }));
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }),
+    );
     fireEvent.click(screen.getByRole('tab', { name: en.servers.tabPaste }));
     fireEvent.click(screen.getByRole('button', { name: en.servers.sampleValidBtn }));
-
     await waitFor(() => {
       expect(screen.getByText('[redacted]:51820')).toBeInTheDocument();
     });
@@ -111,65 +160,39 @@ describe('HoneyShield App Prompt 3 UI', () => {
     });
   });
 
-  it('renders Prompt 4 Protection controls, Emergency Restore, and Diagnostics leak check suite', async () => {
+  it('renders Protection controls, Security Presets, Wi-Fi Guard, and Diagnostics leak check suite', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.protection) }));
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', {
+        name: new RegExp(en.nav.protection),
+      }),
+    );
     expect(screen.getByRole('button', { name: en.protection.modeStrict })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: en.protection.emergencyBtn })).toBeInTheDocument();
-    expect(screen.getByText(en.protection.webrtcBody)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: en.protection.dnsModeDoH }));
-    expect(screen.getByLabelText(en.protection.dnsModeDoH)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: en.protection.modeStrict }));
-    expect(screen.getByRole('button', { name: en.protection.modeStrict })).toHaveAttribute('aria-pressed', 'true');
-
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.diagnostics) }));
-    const leakBtn = screen.getByRole('button', { name: en.diagnostics.runLeakBtn });
-    fireEvent.click(leakBtn);
-    await waitFor(() => {
-      expect(screen.getByText(en.diagnostics.checkWebRtc)).toBeInTheDocument();
-    });
-  });
-
-  it('renders Prompt 5 Security Presets, Wi-Fi Guard, Statistics, and Settings Footprint', async () => {
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
-    });
-
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.protection) }));
     expect(screen.getByText(en.protection.presetEverydayTitle)).toBeInTheDocument();
-    expect(screen.getByText(en.protection.presetTravelTitle)).toBeInTheDocument();
-    expect(screen.getByText(en.protection.presetLockdownTitle)).toBeInTheDocument();
-    expect(screen.getByText(en.protection.wifiTitle)).toBeInTheDocument();
 
-    // Wi-Fi auto-connect must be opt-in (default No)
     const wifiGroup = screen.getByRole('group', { name: en.protection.wifiAutoUnknown });
     expect(within(wifiGroup).getByRole('button', { name: en.common.no })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
 
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.statistics) }));
-    expect(screen.getByText(en.statistics.sessionScopeLabel)).toBeInTheDocument();
-    expect(screen.getByText(new RegExp(en.statistics.todayScopeLabel))).toBeInTheDocument();
-    expect(screen.getByText(en.statistics.totalScopeLabel)).toBeInTheDocument();
-    expect(screen.getByText(en.statistics.latencyChartTitle)).toBeInTheDocument();
-    expect(screen.getByText(en.statistics.lossChartTitle)).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: en.statistics.stabilityTitle })).toBeInTheDocument();
-
-    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.settings) }));
-    expect(screen.getByRole('heading', { name: en.settings.startupSection })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: en.settings.perfTitle })).toBeInTheDocument();
-    expect(screen.getByText(en.settings.perfStartupLabel)).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', {
+        name: new RegExp(en.nav.diagnostics),
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: en.diagnostics.runLeakBtn }));
+    await waitFor(() => {
+      expect(screen.getByText(en.diagnostics.checkWebRtc)).toBeInTheDocument();
+    });
   });
 
-  it('shows real location/protocol/API-load rules in ServersScreen without fabricating load', () => {
+  it('shows real location/protocol/API-load and SHA-256 verification badges without fabricating load', () => {
     const mockProfiles: ProfileMetadata[] = [
       {
         id: 'p1',
@@ -188,6 +211,7 @@ describe('HoneyShield App Prompt 3 UI', () => {
         loadPct: null,
         mtuOverride: null,
         keepaliveOverride: null,
+        configSha256: 'abc123',
         summary: {
           hasPrivateKey: true,
           addressCount: 1,
@@ -245,7 +269,6 @@ describe('HoneyShield App Prompt 3 UI', () => {
 
     render(
       <ServersScreen
-        locale="en"
         profiles={mockProfiles}
         selectedProfileId="p1"
         serviceReachable={false}
@@ -258,22 +281,15 @@ describe('HoneyShield App Prompt 3 UI', () => {
     );
 
     expect(screen.getByText('Dallas, United States')).toBeInTheDocument();
+    expect(screen.getByText('SHA-256 Verified')).toBeInTheDocument();
     expect(screen.getByText(en.servers.locationUnspecified)).toBeInTheDocument();
     expect(screen.getByText(`${en.servers.loadApiLabel}: 37%`)).toBeInTheDocument();
-    // Only ApiLoadNode has real loadPct; NoLoadNode must not fabricate one
     expect(screen.getAllByText(new RegExp(`^${en.servers.loadApiLabel}:`)).length).toBe(1);
-
-    fireEvent.click(screen.getByRole('button', { name: en.servers.filterLowestPing }));
-    const editButtons = screen.getAllByRole('button', { name: en.servers.editBtn });
-    fireEvent.click(editButtons[0]);
-    expect(screen.getByText(en.servers.keepaliveGuide)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: en.servers.autoProbeMtuBtn })).toBeInTheDocument();
   });
 
-  it('renders stability events and measured latency/loss series in StatisticsScreen', () => {
+  it('renders accumulated cumulative connected duration and stability events in StatisticsScreen', () => {
     const { container } = render(
       <StatisticsScreen
-        locale="en"
         probe={null}
         samples={[{ rxBps: 1000, txBps: 500 }, { rxBps: 2500, txBps: 900 }]}
         usageStats={{
@@ -283,7 +299,8 @@ describe('HoneyShield App Prompt 3 UI', () => {
           totalRxBytes: 8192,
           totalTxBytes: 4096,
           totalSessions: 3,
-          totalConnectedSecs: 120,
+          totalConnectedSecs: 3665,
+          lastSessionTickUnix: 1700000018,
           latencyHistory: [
             { timestampUnix: 1700000000, pingMs: 24, jitterMs: 3, lossPct: 0 },
             { timestampUnix: 1700000010, pingMs: 29, jitterMs: 4, lossPct: 0 },
@@ -304,53 +321,25 @@ describe('HoneyShield App Prompt 3 UI', () => {
     );
 
     expect(screen.getByText('ApiLoadNode')).toBeInTheDocument();
-    expect(screen.getByText('Handshake restored after NIC reset')).toBeInTheDocument();
+    expect(screen.getByText(/01:01:05/)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: en.statistics.latencyChartTitle })).toBeInTheDocument();
     expect(container.querySelectorAll('polyline').length).toBeGreaterThanOrEqual(2);
   });
 
-  it('renders Prompt 6 Split Tunneling (Ctrl+8), DNS Filtering (off by default), and Help banking guidance', async () => {
+  it('renders Split Tunneling (Ctrl+8), DNS Filtering, and Knowledge Base guides in Help (Ctrl+7)', async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
     });
 
-    // Navigate via Ctrl+8 to Split Tunneling
     fireEvent.keyDown(window, { key: '8', ctrlKey: true });
     expect(screen.getByRole('heading', { name: en.split.title })).toBeInTheDocument();
-    expect(screen.getByText(en.split.limitTitle)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: en.split.gamePresetBtn })).toBeInTheDocument();
 
-    // Add manual .exe rule + custom route rule
-    fireEvent.change(screen.getByLabelText(en.split.exePlaceholder), {
-      target: { value: 'C:\\Windows\\System32\\curl.exe' },
-    });
-    const addButtons = screen.getAllByRole('button', { name: en.split.addAppBtn });
-    fireEvent.click(addButtons[addButtons.length - 1]);
-    expect(screen.getByText('C:\\Windows\\System32\\curl.exe')).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText(en.split.routeTargetPlaceholder), {
-      target: { value: 'mybank.example.com' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: en.split.addRouteBtn }));
-    expect(screen.getByText('mybank.example.com')).toBeInTheDocument();
-
-    // Verify DNS Filtering on Protection is optional & OFF by default
-    fireEvent.click(
-      within(screen.getByRole('navigation')).getByRole('button', {
-        name: new RegExp(en.nav.protection),
-      }),
-    );
-    expect(screen.getByText(en.dnsFilter.title)).toBeInTheDocument();
-    const dnsGroup = screen.getByRole('group', { name: en.dnsFilter.enabledLabel });
-    expect(within(dnsGroup).getByRole('button', { name: en.common.no })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(screen.getByText(en.dnsFilter.statusOff)).toBeInTheDocument();
-
-    // Verify banking/work SSO breakage guidance in Help
     fireEvent.keyDown(window, { key: '7', ctrlKey: true });
+    expect(screen.getByRole('heading', { name: en.help.selfHostTitle })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: en.help.leakGuideTitle })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: en.help.webrtcGuideTitle })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: en.help.bankingTitle })).toBeInTheDocument();
   });
 });

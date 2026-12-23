@@ -10,7 +10,7 @@ import {
   Route,
   Trash2,
 } from 'lucide-react';
-import { getDictionary, type Locale } from '../i18n';
+import { getDictionary } from '../i18n';
 import {
   applyGameSplitPreset,
   checkSplitConflicts,
@@ -30,7 +30,6 @@ import type {
 import { StatusPill } from '../components/StatusPill';
 
 interface SplitTunnelScreenProps {
-  locale: Locale;
   probe: UiServiceProbe | null;
   protectionPolicy: ProtectionPolicy;
   splitPolicy: SplitTunnelPolicy;
@@ -42,7 +41,6 @@ interface SplitTunnelScreenProps {
 }
 
 export function SplitTunnelScreen({
-  locale,
   probe,
   protectionPolicy,
   splitPolicy,
@@ -52,7 +50,7 @@ export function SplitTunnelScreen({
   splitError,
   splitSuccess,
 }: SplitTunnelScreenProps) {
-  const t = getDictionary(locale);
+  const t = getDictionary();
   const tauri = isTauriRuntime();
   const [draft, setDraft] = useState<SplitTunnelPolicy>(splitPolicy);
   const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);

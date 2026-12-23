@@ -166,11 +166,16 @@ pub fn probe_icmp_host(host: &str, count: u32, timeout_ms: u32) -> PingProbeResu
     let payload = *b"HoneyShieldEcho!";
     let mut rtts: Vec<f64> = Vec::new();
     let probes = count.clamp(1, 10);
-    for _ in 0..probes {
+    for idx in 0..probes {
         if let Ok((win_icmp::IP_SUCCESS, rtt)) =
             win_icmp::send_single_echo(v4, &payload, false, timeout_ms)
         {
             rtts.push(rtt as f64);
+        }
+        // Space consecutive probes cleanly so upstream VPN DNS/routers with ICMP rate limits
+        // do not drop back-to-back burst echoes and skew packet loss upward.
+        if idx + 1 < probes && timeout_ms >= 350 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
     }
     compute_probe_stats(probes, &rtts)
