@@ -118,3 +118,14 @@ Prebuilt Binaries License
 - **jsQR** (`jsqr` v1.4.0) — Apache-2.0
 - **x25519-dalek** — BSD-3-Clause
 - **Rust Ecosystem Crates** (`serde`, `serde_json`, `zeroize`, `windows-sys`, `thiserror`, `uuid`, `getrandom`) — Apache-2.0 OR MIT
+
+---
+
+## 4. Open DNS Blocklist Feeds (User-Controlled / Starter Lists)
+
+HoneyShield DNS filtering is **off by default** and optionally applies local blocklists inside `HoneyShieldService` with user allowlist precedence and fail-open recovery. Open community feeds supported for bundled starter lists and user-triggered updates:
+
+- **StevenBlack/hosts** (`https://github.com/StevenBlack/hosts`) — **MIT License** (Copyright © Steven Black; unified Adware + Malware + optional Social/Porn hosts lists)
+- **The Block List Project** (`https://github.com/blocklistproject/Lists`) — **The Unlicense / MIT License** (`ads-nl.txt`, `tracking-nl.txt`, `malware-nl.txt`, `phishing-nl.txt`, `ransomware-nl.txt`, `porn-nl.txt`)
+- **Phishing.Database** (`https://github.com/Phishing-Database/Phishing.Database`) — **MIT License** (Copyright © 2018-2025 Mitchell Krog, Nissar Chababy & Contributors; active phishing domain lists)
+- **URLHaus by abuse.ch (`urlhaus-filter`)** (`https://urlhaus.abuse.ch/`) — **Creative Commons Zero v1.0 Universal (CC0 1.0)** under abuse.ch Fair Use Principles (non-commercial malware/botnet distribution threat feed)

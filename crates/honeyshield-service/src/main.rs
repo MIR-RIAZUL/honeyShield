@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod dns_filter_server;
+#[cfg(windows)]
 mod ipc_server;
 #[cfg(windows)]
 mod netconfig;
@@ -6,6 +8,8 @@ mod netconfig;
 mod policy;
 #[cfg(windows)]
 mod service_mgr;
+#[cfg(windows)]
+mod split_proxy;
 #[cfg(windows)]
 mod tunnel_supervisor;
 #[cfg(windows)]

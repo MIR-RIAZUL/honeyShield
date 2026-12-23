@@ -222,10 +222,7 @@ pub fn list_active_adapter_dns() -> Result<Vec<AdapterDnsInfo>, String> {
                         match (*sa).sa_family {
                             AF_INET => {
                                 let v4 = &*(sa.cast::<SOCKADDR_IN>());
-                                let ip = Ipv4Addr::from(u32::from_ne_bytes(
-                                    v4.sin_addr.S_un.S_addr.to_ne_bytes(),
-                                ));
-                                // Skip Windows legacy stateless site-local FEC0::/10 handled below for v6
+                                let ip = Ipv4Addr::from(v4.sin_addr.S_un.S_addr.to_ne_bytes());
                                 dns_servers.push(IpAddr::V4(ip));
                             }
                             AF_INET6 => {

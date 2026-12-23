@@ -317,6 +317,69 @@ pub fn dispatch_request(
             })
         }
         IpcRequest::GetLogs => IpcResponse::Logs(snapshot_logs()),
+        IpcRequest::GetSplitTunnelPolicy => {
+            IpcResponse::SplitTunnelPolicy(supervisor.current_split_policy())
+        }
+        IpcRequest::SetSplitTunnelPolicy { policy } => {
+            match supervisor.apply_split_policy(policy) {
+                Ok(updated) => IpcResponse::SplitTunnelPolicy(updated),
+                Err(e) => IpcResponse::Error {
+                    code: IpcErrorCode::ServiceError,
+                    message: e,
+                },
+            }
+        }
+        IpcRequest::GetDnsFilterState => {
+            IpcResponse::DnsFilterState(Box::new(supervisor.current_dns_filter_state()))
+        }
+        IpcRequest::SetDnsFilterPolicy { policy } => {
+            match supervisor.apply_dns_filter_policy(policy) {
+                Ok(snap) => IpcResponse::DnsFilterState(Box::new(snap)),
+                Err(e) => IpcResponse::Error {
+                    code: IpcErrorCode::ServiceError,
+                    message: e,
+                },
+            }
+        }
+        IpcRequest::UploadDnsBlocklistChunk {
+            reset,
+            commit,
+            entries,
+        } => match supervisor.upload_dns_blocklist_chunk(reset, commit, entries) {
+            Ok(snap) => IpcResponse::DnsFilterState(Box::new(snap)),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
+        IpcRequest::ClearDnsFilterLog => match supervisor.clear_dns_filter_log() {
+            Ok(snap) => IpcResponse::DnsFilterState(Box::new(snap)),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
+        IpcRequest::ResetDnsFilterStats => match supervisor.reset_dns_filter_stats() {
+            Ok(snap) => IpcResponse::DnsFilterState(Box::new(snap)),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
+        IpcRequest::ResetDnsFailOpen => match supervisor.reset_dns_fail_open() {
+            Ok(snap) => IpcResponse::DnsFilterState(Box::new(snap)),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
+        IpcRequest::TestDnsFilter { domain } => match supervisor.test_dns_filter(&domain) {
+            Ok(res) => IpcResponse::DnsFilterTest(res),
+            Err(e) => IpcResponse::Error {
+                code: IpcErrorCode::ServiceError,
+                message: e,
+            },
+        },
     }
 }
 

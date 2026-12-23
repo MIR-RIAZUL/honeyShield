@@ -7,7 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const PIPE_NAME: &str = r"\\.\pipe\HoneyShieldService";
 
 /// Protocol version for UI/service compatibility checks.
-pub const IPC_PROTOCOL_VERSION: u32 = 3;
+pub const IPC_PROTOCOL_VERSION: u32 = 4;
 
 /// Maximum allowed length-prefixed IPC frame payload (64 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
@@ -78,6 +78,228 @@ pub enum Ipv6Mode {
     #[default]
     TunnelOrBlock,
     BlockAll,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAppMode {
+    #[default]
+    Disabled,
+    ExcludeApps,
+    IncludeApps,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitRouteAction {
+    #[default]
+    Direct,
+    Tunnel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppSplitRule {
+    pub exe_path: String,
+    pub display_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RouteSplitRule {
+    pub id: String,
+    pub target: String,
+    pub action: SplitRouteAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bypass_port() -> u16 {
+    10808
+}
+
+fn default_tunnel_proxy_port() -> u16 {
+    10809
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplitTunnelPolicy {
+    pub enabled: bool,
+    pub app_mode: SplitAppMode,
+    #[serde(default)]
+    pub allow_bypass_under_kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub proxy_enabled: bool,
+    #[serde(default = "default_bypass_port")]
+    pub bypass_port: u16,
+    #[serde(default = "default_tunnel_proxy_port")]
+    pub tunnel_proxy_port: u16,
+    #[serde(default)]
+    pub app_rules: Vec<AppSplitRule>,
+    #[serde(default)]
+    pub route_rules: Vec<RouteSplitRule>,
+}
+
+impl Default for SplitTunnelPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_mode: SplitAppMode::Disabled,
+            allow_bypass_under_kill_switch: false,
+            proxy_enabled: true,
+            bypass_port: default_bypass_port(),
+            tunnel_proxy_port: default_tunnel_proxy_port(),
+            app_rules: Vec::new(),
+            route_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsFilterCategory {
+    Malware,
+    Phishing,
+    Botnet,
+    Tracker,
+    Ad,
+    Adult,
+    Social,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsFilterCategories {
+    pub ads: bool,
+    pub trackers: bool,
+    pub malware: bool,
+    pub phishing: bool,
+    pub botnet: bool,
+    pub adult: bool,
+    pub social: bool,
+}
+
+impl Default for DnsFilterCategories {
+    fn default() -> Self {
+        Self {
+            ads: true,
+            trackers: true,
+            malware: true,
+            phishing: true,
+            botnet: true,
+            adult: false,
+            social: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomBlocklistSource {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub category: DnsFilterCategory,
+    pub enabled: bool,
+    #[serde(default)]
+    pub domain_count: u32,
+    #[serde(default)]
+    pub last_updated_unix: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsFilterPolicy {
+    pub enabled: bool,
+    pub paused: bool,
+    #[serde(default = "default_true")]
+    pub log_blocked_domains: bool,
+    pub categories: DnsFilterCategories,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub custom_block_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_sources: Vec<CustomBlocklistSource>,
+}
+
+impl Default for DnsFilterPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            paused: false,
+            log_blocked_domains: true,
+            categories: DnsFilterCategories::default(),
+            allowlist: Vec::new(),
+            custom_block_domains: Vec::new(),
+            custom_sources: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsCategoryCounts {
+    pub ads: u64,
+    pub trackers: u64,
+    pub malware: u64,
+    pub phishing: u64,
+    pub botnet: u64,
+    pub adult: u64,
+    pub social: u64,
+    pub custom: u64,
+    pub total_blocked: u64,
+    pub total_queries: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedDnsEvent {
+    pub timestamp_unix: u64,
+    pub domain: String,
+    pub category: DnsFilterCategory,
+    pub source_label: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsFilterSnapshot {
+    pub policy: DnsFilterPolicy,
+    pub stats: DnsCategoryCounts,
+    pub fail_open_active: bool,
+    pub fail_open_reason: Option<String>,
+    pub listener_addr: Option<String>,
+    pub loaded_rule_count: u64,
+    pub recent_blocked: Vec<BlockedDnsEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsFilterTestResult {
+    pub domain: String,
+    pub decision: String,
+    pub category: Option<DnsFilterCategory>,
+    pub matched_rule: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsBlocklistChunkEntry {
+    pub domain: String,
+    pub category: DnsFilterCategory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +383,25 @@ pub enum IpcRequest {
     EmergencyRestore,
     Diagnostics,
     GetLogs,
+    GetSplitTunnelPolicy,
+    SetSplitTunnelPolicy {
+        policy: SplitTunnelPolicy,
+    },
+    GetDnsFilterState,
+    SetDnsFilterPolicy {
+        policy: DnsFilterPolicy,
+    },
+    UploadDnsBlocklistChunk {
+        reset: bool,
+        commit: bool,
+        entries: Vec<DnsBlocklistChunkEntry>,
+    },
+    ClearDnsFilterLog,
+    ResetDnsFilterStats,
+    ResetDnsFailOpen,
+    TestDnsFilter {
+        domain: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +445,26 @@ pub struct ServiceStatusSnapshot {
     pub tunnel_ping_ms: Option<f64>,
     pub tunnel_jitter_ms: Option<f64>,
     pub tunnel_loss_pct: Option<f64>,
+    #[serde(default)]
+    pub split_tunnel_active: bool,
+    #[serde(default)]
+    pub split_direct_routes_count: u32,
+    #[serde(default)]
+    pub split_app_locks_count: u32,
+    #[serde(default)]
+    pub bypass_proxy_listening: Option<String>,
+    #[serde(default)]
+    pub tunnel_proxy_listening: Option<String>,
+    #[serde(default)]
+    pub dns_filter_active: bool,
+    #[serde(default)]
+    pub dns_filter_paused: bool,
+    #[serde(default)]
+    pub dns_filter_fail_open: bool,
+    #[serde(default)]
+    pub dns_filter_status_note: Option<String>,
+    #[serde(default)]
+    pub dns_blocked_total: u64,
     pub engine_wired: bool,
     pub note: String,
 }
@@ -238,6 +499,16 @@ impl Default for ServiceStatusSnapshot {
             tunnel_ping_ms: None,
             tunnel_jitter_ms: None,
             tunnel_loss_pct: None,
+            split_tunnel_active: false,
+            split_direct_routes_count: 0,
+            split_app_locks_count: 0,
+            bypass_proxy_listening: None,
+            tunnel_proxy_listening: None,
+            dns_filter_active: false,
+            dns_filter_paused: false,
+            dns_filter_fail_open: false,
+            dns_filter_status_note: None,
+            dns_blocked_total: 0,
             engine_wired: true,
             note: "Ready".to_string(),
         }
@@ -286,6 +557,9 @@ pub enum IpcResponse {
     EmergencyRestore(EmergencyRestoreReport),
     Diagnostics(DiagnosticsSnapshot),
     Logs(Vec<ServiceLogEntry>),
+    SplitTunnelPolicy(SplitTunnelPolicy),
+    DnsFilterState(Box<DnsFilterSnapshot>),
+    DnsFilterTest(DnsFilterTestResult),
     Ack {
         message: String,
     },
@@ -413,6 +687,77 @@ pub fn validate_protection_policy(policy: &ProtectionPolicy) -> Result<(), IpcVa
     Ok(())
 }
 
+pub fn validate_split_tunnel_policy(policy: &SplitTunnelPolicy) -> Result<(), IpcValidationError> {
+    if policy.bypass_port < 1024 || policy.tunnel_proxy_port < 1024 {
+        return Err(IpcValidationError::InvalidPolicy(
+            "split proxy ports must be between 1024 and 65535".into(),
+        ));
+    }
+    if policy.bypass_port == policy.tunnel_proxy_port {
+        return Err(IpcValidationError::InvalidPolicy(
+            "bypass and tunnel split proxy ports must be distinct".into(),
+        ));
+    }
+    if policy.app_rules.len() > 128 || policy.route_rules.len() > 256 {
+        return Err(IpcValidationError::InvalidPolicy(
+            "split rule count limit exceeded".into(),
+        ));
+    }
+    for app in &policy.app_rules {
+        let p = app.exe_path.trim();
+        if p.is_empty()
+            || p.len() > 260
+            || p.chars().any(|c| c.is_control())
+            || !p.to_ascii_lowercase().ends_with(".exe")
+        {
+            return Err(IpcValidationError::InvalidPolicy(format!(
+                "invalid executable path '{}'",
+                app.exe_path
+            )));
+        }
+    }
+    for rule in &policy.route_rules {
+        let t = rule.target.trim();
+        if t.is_empty()
+            || t.len() > 253
+            || t.chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '*' | '<' | '>'))
+        {
+            return Err(IpcValidationError::InvalidPolicy(format!(
+                "invalid routing rule target '{}'",
+                rule.target
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_dns_filter_policy(policy: &DnsFilterPolicy) -> Result<(), IpcValidationError> {
+    if policy.allowlist.len() > 2048 || policy.custom_block_domains.len() > 4096 {
+        return Err(IpcValidationError::InvalidPolicy(
+            "allowlist or inline block domain limit exceeded".into(),
+        ));
+    }
+    if policy.custom_sources.len() > 32 {
+        return Err(IpcValidationError::InvalidPolicy(
+            "at most 32 custom blocklist sources supported".into(),
+        ));
+    }
+    for d in policy
+        .allowlist
+        .iter()
+        .chain(policy.custom_block_domains.iter())
+    {
+        let t = d.trim();
+        if t.is_empty() || t.len() > 253 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(IpcValidationError::InvalidPolicy(format!(
+                "invalid domain entry '{t}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_request(req: &IpcRequest) -> Result<(), IpcValidationError> {
     match req {
         IpcRequest::Connect {
@@ -429,6 +774,30 @@ pub fn validate_request(req: &IpcRequest) -> Result<(), IpcValidationError> {
         }
         IpcRequest::SetProtectionPolicy { policy } => {
             validate_protection_policy(policy)?;
+        }
+        IpcRequest::SetSplitTunnelPolicy { policy } => {
+            validate_split_tunnel_policy(policy)?;
+        }
+        IpcRequest::SetDnsFilterPolicy { policy } => {
+            validate_dns_filter_policy(policy)?;
+        }
+        IpcRequest::UploadDnsBlocklistChunk { entries, .. } => {
+            if entries.len() > 512 {
+                return Err(IpcValidationError::InvalidPolicy(
+                    "chunk entry count exceeds 512".into(),
+                ));
+            }
+        }
+        IpcRequest::TestDnsFilter { domain } => {
+            let d = domain.trim();
+            if d.is_empty()
+                || d.len() > 253
+                || d.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(IpcValidationError::InvalidPolicy(
+                    "invalid test domain".into(),
+                ));
+            }
         }
         _ => {}
     }
@@ -545,5 +914,28 @@ mod tests {
         p.doh_template = Some("https://dns.quad9.net/dns-query".into());
         p.custom_dns.clear();
         assert!(validate_protection_policy(&p).is_err());
+    }
+
+    #[test]
+    fn validates_split_and_dns_filter_policies() {
+        let mut sp = SplitTunnelPolicy::default();
+        assert!(validate_split_tunnel_policy(&sp).is_ok());
+
+        sp.bypass_port = 80;
+        assert!(validate_split_tunnel_policy(&sp).is_err());
+
+        sp.bypass_port = 10808;
+        sp.app_rules.push(AppSplitRule {
+            exe_path: r"C:\Windows\System32\curl.exe".into(),
+            display_name: "curl".into(),
+            enabled: true,
+        });
+        assert!(validate_split_tunnel_policy(&sp).is_ok());
+
+        let mut df = DnsFilterPolicy::default();
+        df.allowlist.push("bank.example.com".into());
+        assert!(validate_dns_filter_policy(&df).is_ok());
+        df.allowlist.push("bad domain".into());
+        assert!(validate_dns_filter_policy(&df).is_err());
     }
 }

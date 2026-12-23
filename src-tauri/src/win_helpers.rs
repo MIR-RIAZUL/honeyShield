@@ -8,7 +8,8 @@ mod inner {
         GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -131,6 +132,28 @@ mod inner {
         pick_save_file_path(default_name, "conf", "WireGuard Config")
     }
 
+    pub fn pick_open_file_path(ext_pattern: &str, filter_label: &str) -> Option<PathBuf> {
+        let mut buf = [0u16; 512];
+        let filter: Vec<u16> =
+            format!("{filter_label} ({ext_pattern})\0{ext_pattern}\0All Files (*.*)\0*.*\0\0")
+                .encode_utf16()
+                .collect();
+        unsafe {
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = buf.as_mut_ptr();
+            ofn.nMaxFile = buf.len() as u32;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+            } else {
+                None
+            }
+        }
+    }
+
     const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE_NAME: &str = "HoneyShieldVPN";
 
@@ -238,6 +261,10 @@ mod inner {
         None
     }
 
+    pub fn pick_open_file_path(_ext_pattern: &str, _filter_label: &str) -> Option<PathBuf> {
+        None
+    }
+
     pub fn get_launch_at_login() -> bool {
         false
     }
@@ -249,5 +276,5 @@ mod inner {
 
 pub use inner::{
     elevate_ensure_service_running, elevate_service_command, get_launch_at_login,
-    pick_export_conf_path, pick_save_file_path, set_launch_at_login,
+    pick_export_conf_path, pick_open_file_path, pick_save_file_path, set_launch_at_login,
 };

@@ -1,6 +1,9 @@
 use std::net::IpAddr;
 
-use honeyshield_shared::{Ipv6Mode, KillSwitchMode, ProtectionPolicy};
+use honeyshield_core::CidrPrefix;
+use honeyshield_shared::{
+    Ipv6Mode, KillSwitchMode, ProtectionPolicy, SplitAppMode, SplitTunnelPolicy,
+};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
@@ -539,6 +542,17 @@ unsafe fn add_block_all_rules(
     Ok(())
 }
 
+/// Arguments needed to configure dynamic kernel WFP tunnel & split-tunnel filters cleanly.
+pub struct TunnelWfpConfig<'a> {
+    pub tunnel_luid: u64,
+    pub peer_endpoints: &'a [std::net::SocketAddr],
+    pub full_tunnel_v4: bool,
+    pub tunnel_allows_ipv6: bool,
+    pub policy: &'a ProtectionPolicy,
+    pub split_policy: &'a SplitTunnelPolicy,
+    pub direct_split_cidrs: &'a [CidrPrefix],
+}
+
 impl WfpController {
     pub fn new() -> Self {
         Self {
@@ -645,15 +659,18 @@ impl WfpController {
         }
     }
 
-    /// Arms dynamic tunnel permit rules (and isolation rules when standby Kill Switch is Off).
+    /// Arms dynamic tunnel permit rules (and isolation/split rules for active tunnel session).
     pub fn activate_tunnel(
         &self,
-        tunnel_luid: u64,
-        peer_endpoints: &[std::net::SocketAddr],
-        full_tunnel_v4: bool,
-        tunnel_allows_ipv6: bool,
-        policy: &ProtectionPolicy,
+        cfg: TunnelWfpConfig<'_>,
     ) -> Result<ActiveTunnelWfpGuard, String> {
+        let tunnel_luid = cfg.tunnel_luid;
+        let peer_endpoints = cfg.peer_endpoints;
+        let full_tunnel_v4 = cfg.full_tunnel_v4;
+        let tunnel_allows_ipv6 = cfg.tunnel_allows_ipv6;
+        let policy = cfg.policy;
+        let split_policy = cfg.split_policy;
+        let direct_split_cidrs = cfg.direct_split_cidrs;
         if self.active_mode == KillSwitchMode::Off {
             unsafe { ensure_persistent_provider_and_sublayer()? };
         }
@@ -797,6 +814,107 @@ impl WfpController {
                             false,
                             &[cond_tun],
                         )?;
+                    }
+                }
+
+                // Weight 12: Permit explicit Direct split-route CIDRs when tunnel up & bypass permitted
+                let allow_split_direct = split_policy.enabled
+                    && policy.kill_switch != KillSwitchMode::StrictBoot
+                    && (policy.kill_switch == KillSwitchMode::Off
+                        || split_policy.allow_bypass_under_kill_switch);
+                if allow_split_direct {
+                    for cidr in direct_split_cidrs {
+                        match cidr.addr {
+                            IpAddr::V4(v4) => {
+                                let mask = if cidr.prefix_len == 0 {
+                                    [0u8; 4]
+                                } else {
+                                    (!0u32 << (32 - u32::from(cidr.prefix_len))).to_be_bytes()
+                                };
+                                add_v4_bidirectional_subnet(
+                                    guard.0,
+                                    "Permit split direct v4",
+                                    v4.octets(),
+                                    mask,
+                                    12,
+                                    false,
+                                )?;
+                            }
+                            IpAddr::V6(v6) if policy.ipv6_mode != Ipv6Mode::BlockAll => {
+                                add_v6_bidirectional_subnet(
+                                    guard.0,
+                                    "Permit split direct v6",
+                                    v6.octets(),
+                                    cidr.prefix_len,
+                                    12,
+                                    false,
+                                )?;
+                            }
+                            IpAddr::V6(_) => {}
+                        }
+                    }
+                }
+
+                // Weight 13: Per-app VPN-Only Lock (`IncludeApps` mode) via ALE_APP_ID.
+                // Weight 15 (Loopback) and Weight 14 (Permit TUN) override Weight 13, so locked apps
+                // work cleanly through the HoneyShield tunnel while being blocked on all physical NICs
+                // (even overriding Weight 12 LAN / Direct split-route permits).
+                if split_policy.enabled && split_policy.app_mode == SplitAppMode::IncludeApps {
+                    for rule in split_policy.app_rules.iter().filter(|a| a.enabled) {
+                        let trimmed_path = rule.exe_path.trim();
+                        let wpath = to_wstr(trimmed_path);
+                        let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+                        let app_rc = FwpmGetAppIdFromFileName0(wpath.as_ptr(), &mut app_id);
+                        if app_rc == 0 && !app_id.is_null() {
+                            let cond_app = FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                                matchType: FWP_MATCH_EQUAL,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_BYTE_BLOB_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                                },
+                            };
+                            for (name, layer) in [
+                                (
+                                    "Block VPN-only app off-tunnel v4 out",
+                                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                                ),
+                                (
+                                    "Block VPN-only app off-tunnel v4 in",
+                                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                                ),
+                                (
+                                    "Block VPN-only app off-tunnel v6 out",
+                                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                                ),
+                                (
+                                    "Block VPN-only app off-tunnel v6 in",
+                                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                                ),
+                            ] {
+                                add_filter(
+                                    guard.0,
+                                    name,
+                                    layer,
+                                    FWP_ACTION_BLOCK,
+                                    13,
+                                    false,
+                                    &[cond_app],
+                                )?;
+                            }
+                            FwpmFreeMemory0(
+                                &mut app_id as *mut *mut FWP_BYTE_BLOB
+                                    as *mut *mut std::ffi::c_void,
+                            );
+                        } else {
+                            crate::wireguard_nt::push_service_log(
+                                "WARN",
+                                format!(
+                                    "FwpmGetAppIdFromFileName0 failed for '{}' (0x{:08X}); app-lock skipped.",
+                                    trimmed_path, app_rc
+                                ),
+                            );
+                        }
                     }
                 }
 

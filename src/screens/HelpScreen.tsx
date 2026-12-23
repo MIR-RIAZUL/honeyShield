@@ -33,6 +33,14 @@ export function HelpScreen({ locale }: HelpScreenProps) {
       <article className="card">
         <h2 className="card-title">
           <ShieldCheck size={16} aria-hidden="true" />
+          <span>{t.help.bankingTitle}</span>
+        </h2>
+        <p className="muted-text">{t.help.bankingBody}</p>
+      </article>
+
+      <article className="card">
+        <h2 className="card-title">
+          <ShieldCheck size={16} aria-hidden="true" />
           <span>{t.help.privacyTitle}</span>
         </h2>
         <p className="muted-text">{t.help.privacyBody}</p>

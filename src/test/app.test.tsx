@@ -308,4 +308,49 @@ describe('HoneyShield App Prompt 3 UI', () => {
     expect(screen.getByRole('img', { name: en.statistics.latencyChartTitle })).toBeInTheDocument();
     expect(container.querySelectorAll('polyline').length).toBeGreaterThanOrEqual(2);
   });
+
+  it('renders Prompt 6 Split Tunneling (Ctrl+8), DNS Filtering (off by default), and Help banking guidance', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: en.dashboard.title })).toBeInTheDocument();
+    });
+
+    // Navigate via Ctrl+8 to Split Tunneling
+    fireEvent.keyDown(window, { key: '8', ctrlKey: true });
+    expect(screen.getByRole('heading', { name: en.split.title })).toBeInTheDocument();
+    expect(screen.getByText(en.split.limitTitle)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.split.gamePresetBtn })).toBeInTheDocument();
+
+    // Add manual .exe rule + custom route rule
+    fireEvent.change(screen.getByLabelText(en.split.exePlaceholder), {
+      target: { value: 'C:\\Windows\\System32\\curl.exe' },
+    });
+    const addButtons = screen.getAllByRole('button', { name: en.split.addAppBtn });
+    fireEvent.click(addButtons[addButtons.length - 1]);
+    expect(screen.getByText('C:\\Windows\\System32\\curl.exe')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(en.split.routeTargetPlaceholder), {
+      target: { value: 'mybank.example.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: en.split.addRouteBtn }));
+    expect(screen.getByText('mybank.example.com')).toBeInTheDocument();
+
+    // Verify DNS Filtering on Protection is optional & OFF by default
+    fireEvent.click(
+      within(screen.getByRole('navigation')).getByRole('button', {
+        name: new RegExp(en.nav.protection),
+      }),
+    );
+    expect(screen.getByText(en.dnsFilter.title)).toBeInTheDocument();
+    const dnsGroup = screen.getByRole('group', { name: en.dnsFilter.enabledLabel });
+    expect(within(dnsGroup).getByRole('button', { name: en.common.no })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByText(en.dnsFilter.statusOff)).toBeInTheDocument();
+
+    // Verify banking/work SSO breakage guidance in Help
+    fireEvent.keyDown(window, { key: '7', ctrlKey: true });
+    expect(screen.getByRole('heading', { name: en.help.bankingTitle })).toBeInTheDocument();
+  });
 });

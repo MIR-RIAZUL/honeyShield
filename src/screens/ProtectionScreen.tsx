@@ -1,8 +1,28 @@
 import { useEffect, useState } from 'react';
-import { GlobeLock, LifeBuoy, Network, Plus, Shield, ShieldAlert, Wifi, X } from 'lucide-react';
+import {
+  Filter,
+  FolderOpen,
+  GlobeLock,
+  LifeBuoy,
+  Network,
+  PauseCircle,
+  PlayCircle,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  ShieldAlert,
+  Wifi,
+  X,
+} from 'lucide-react';
 import { getDictionary, type Locale } from '../i18n';
-import { isTauriRuntime } from '../lib/tauriBridge';
+import { formatClockTime } from '../lib/formatters';
+import { isTauriRuntime, pickBlocklistFile, testDnsFilter } from '../lib/tauriBridge';
 import type {
+  DnsFilterCategory,
+  DnsFilterPolicy,
+  DnsFilterSnapshot,
+  DnsFilterTestResult,
   DnsLeakMode,
   EmergencyRestoreReport,
   Ipv6Mode,
@@ -31,6 +51,17 @@ interface ProtectionScreenProps {
   onUpdateWifiPolicy: (next: WifiPolicy) => Promise<void>;
   onTrustWifiSsid: (ssid: string) => Promise<void>;
   onRemoveTrustedSsid: (ssid: string) => Promise<void>;
+  dnsFilterState: DnsFilterSnapshot;
+  onUpdateDnsFilterPolicy: (next: DnsFilterPolicy) => Promise<void>;
+  onRefreshDnsFeeds: () => Promise<void>;
+  onImportBlocklistSource: (
+    name: string,
+    source: string,
+    category: DnsFilterCategory,
+  ) => Promise<void>;
+  onClearDnsFilterLog: () => Promise<void>;
+  onResetDnsFilterStats: () => Promise<void>;
+  onResetDnsFailOpen: () => Promise<void>;
 }
 
 export function ProtectionScreen({
@@ -49,6 +80,13 @@ export function ProtectionScreen({
   onUpdateWifiPolicy,
   onTrustWifiSsid,
   onRemoveTrustedSsid,
+  dnsFilterState,
+  onUpdateDnsFilterPolicy,
+  onRefreshDnsFeeds,
+  onImportBlocklistSource,
+  onClearDnsFilterLog,
+  onResetDnsFilterStats,
+  onResetDnsFailOpen,
 }: ProtectionScreenProps) {
   const t = getDictionary(locale);
   const [draft, setDraft] = useState<ProtectionPolicy>(policy);
@@ -56,6 +94,19 @@ export function ProtectionScreen({
   const [dohUrl, setDohUrl] = useState(policy.dohTemplate ?? 'https://dns.quad9.net/dns-query');
   const [dotHost, setDotHost] = useState(policy.dotHostname ?? 'dns.quad9.net');
   const [ssidInput, setSsidInput] = useState('');
+  const [allowInput, setAllowInput] = useState('');
+  const [blockInput, setBlockInput] = useState('');
+  const [sourceNameInput, setSourceNameInput] = useState('');
+  const [sourcePathInput, setSourcePathInput] = useState('');
+  const [sourceCat, setSourceCat] = useState<DnsFilterCategory>('custom');
+  const [testDomainInput, setTestDomainInput] = useState('');
+  const [testResult, setTestResult] = useState<DnsFilterTestResult | null>(null);
+  const [dnsBusy, setDnsBusy] = useState(false);
+  const [dnsMsg, setDnsMsg] = useState<string | null>(null);
+  const [dnsErr, setDnsErr] = useState<string | null>(null);
+
+  const df = dnsFilterState.policy;
+  const tauri = isTauriRuntime();
 
   useEffect(() => {
     setDraft(policy);
@@ -491,6 +542,473 @@ export function ProtectionScreen({
         </div>
       )}
       {policySuccess && <div className="alert-ok">{policySuccess}</div>}
+
+      {/* DNS Filtering (Optional — Off by Default) */}
+      <article className="card stack-md">
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <h2 className="card-title" style={{ margin: 0 }}>
+            <Filter size={16} aria-hidden="true" />
+            <span>{t.dnsFilter.title}</span>
+          </h2>
+          <StatusPill
+            tone={
+              dnsFilterState.failOpenActive
+                ? 'warn'
+                : df.enabled && !df.paused
+                  ? 'safe'
+                  : 'neutral'
+            }
+            label={
+              dnsFilterState.failOpenActive
+                ? t.dnsFilter.statusFailOpen
+                : !df.enabled
+                  ? t.dnsFilter.statusOff
+                  : df.paused
+                    ? t.dnsFilter.statusPaused
+                    : `${t.dnsFilter.statusActive} (${dnsFilterState.loadedRuleCount} rules)`
+            }
+          />
+        </div>
+
+        <p className="muted-text">{t.dnsFilter.subtitle}</p>
+
+        {dnsFilterState.failOpenActive && dnsFilterState.failOpenReason && (
+          <div className="warning-box stack-md" role="alert">
+            <span>{dnsFilterState.failOpenReason}</span>
+            <div>
+              <button
+                type="button"
+                className="btn"
+                disabled={!tauri || dnsBusy}
+                onClick={async () => {
+                  setDnsBusy(true);
+                  try {
+                    await onResetDnsFailOpen();
+                  } finally {
+                    setDnsBusy(false);
+                  }
+                }}
+              >
+                {t.dnsFilter.rearmBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="btn-row">
+          <div className="segmented" role="group" aria-label={t.dnsFilter.enabledLabel}>
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={!df.enabled}
+              onClick={() => void onUpdateDnsFilterPolicy({ ...df, enabled: false })}
+            >
+              {t.common.no}
+            </button>
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={df.enabled}
+              onClick={() => void onUpdateDnsFilterPolicy({ ...df, enabled: true })}
+            >
+              {t.common.yes}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={!df.enabled}
+            onClick={() => void onUpdateDnsFilterPolicy({ ...df, paused: !df.paused })}
+          >
+            {df.paused ? (
+              <PlayCircle size={15} aria-hidden="true" />
+            ) : (
+              <PauseCircle size={15} aria-hidden="true" />
+            )}
+            <span>{df.paused ? t.dnsFilter.resumeBtn : t.dnsFilter.pauseBtn}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={!tauri || dnsBusy}
+            onClick={async () => {
+              setDnsErr(null);
+              setDnsMsg(null);
+              setDnsBusy(true);
+              try {
+                await onRefreshDnsFeeds();
+                setDnsMsg(t.dnsFilter.feedsUpdatedMsg);
+              } catch (err) {
+                setDnsErr(err instanceof Error ? err.message : String(err));
+              } finally {
+                setDnsBusy(false);
+              }
+            }}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>{t.dnsFilter.updateFeedsBtn}</span>
+          </button>
+        </div>
+
+        <div>
+          <span className="field-label">{t.dnsFilter.categoriesTitle}</span>
+          <div className="btn-row" style={{ marginTop: '6px' }}>
+            {(
+              [
+                ['ads', t.dnsFilter.catAds],
+                ['trackers', t.dnsFilter.catTrackers],
+                ['malware', t.dnsFilter.catMalware],
+                ['phishing', t.dnsFilter.catPhishing],
+                ['botnet', t.dnsFilter.catBotnet],
+                ['adult', t.dnsFilter.catAdult],
+                ['social', t.dnsFilter.catSocial],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className="btn"
+                aria-pressed={df.categories[key]}
+                style={{
+                  borderColor: df.categories[key] ? 'var(--accent)' : undefined,
+                  fontWeight: df.categories[key] ? 700 : 500,
+                }}
+                onClick={() =>
+                  void onUpdateDnsFilterPolicy({
+                    ...df,
+                    categories: {
+                      ...df.categories,
+                      [key]: !df.categories[key],
+                    },
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="muted-text" style={{ marginTop: '6px', fontSize: '12px' }}>
+            {t.dnsFilter.noticesNote}
+          </p>
+        </div>
+
+        <div className="card-grid">
+          <div className="stack-md">
+            <span className="field-label">{t.dnsFilter.allowlistTitle}</span>
+            <div className="btn-row">
+              <input
+                type="text"
+                className="field-input mono"
+                style={{ flex: '1 1 180px' }}
+                placeholder={t.dnsFilter.allowlistPlaceholder}
+                aria-label={t.dnsFilter.allowlistPlaceholder}
+                value={allowInput}
+                onChange={(e) => setAllowInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const d = allowInput.trim().toLowerCase();
+                  if (!d || df.allowlist.includes(d)) return;
+                  setAllowInput('');
+                  void onUpdateDnsFilterPolicy({ ...df, allowlist: [...df.allowlist, d] });
+                }}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>{t.dnsFilter.addAllowBtn}</span>
+              </button>
+            </div>
+            {df.allowlist.length > 0 && (
+              <div className="btn-row">
+                {df.allowlist.map((dom) => (
+                  <span key={dom} className="chip">
+                    <span className="mono">{dom}</span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: '20px', height: '20px', border: 'none' }}
+                      aria-label={`${t.servers.deleteBtn} ${dom}`}
+                      onClick={() =>
+                        void onUpdateDnsFilterPolicy({
+                          ...df,
+                          allowlist: df.allowlist.filter((x) => x !== dom),
+                        })
+                      }
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="stack-md">
+            <span className="field-label">{t.dnsFilter.customBlockTitle}</span>
+            <div className="btn-row">
+              <input
+                type="text"
+                className="field-input mono"
+                style={{ flex: '1 1 180px' }}
+                placeholder={t.dnsFilter.customBlockPlaceholder}
+                aria-label={t.dnsFilter.customBlockPlaceholder}
+                value={blockInput}
+                onChange={(e) => setBlockInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const d = blockInput.trim().toLowerCase();
+                  if (!d || df.customBlockDomains.includes(d)) return;
+                  setBlockInput('');
+                  void onUpdateDnsFilterPolicy({
+                    ...df,
+                    customBlockDomains: [...df.customBlockDomains, d],
+                  });
+                }}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>{t.dnsFilter.addBlockBtn}</span>
+              </button>
+            </div>
+            {df.customBlockDomains.length > 0 && (
+              <div className="btn-row">
+                {df.customBlockDomains.map((dom) => (
+                  <span key={dom} className="chip">
+                    <span className="mono">{dom}</span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: '20px', height: '20px', border: 'none' }}
+                      aria-label={`${t.servers.deleteBtn} ${dom}`}
+                      onClick={() =>
+                        void onUpdateDnsFilterPolicy({
+                          ...df,
+                          customBlockDomains: df.customBlockDomains.filter((x) => x !== dom),
+                        })
+                      }
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="stack-md">
+          <span className="field-label">{t.dnsFilter.importSourceTitle}</span>
+          <div className="btn-row">
+            <input
+              type="text"
+              className="field-input"
+              style={{ maxWidth: '180px' }}
+              placeholder={t.dnsFilter.importNamePlaceholder}
+              value={sourceNameInput}
+              onChange={(e) => setSourceNameInput(e.target.value)}
+            />
+            <input
+              type="text"
+              className="field-input mono"
+              style={{ flex: '1 1 220px' }}
+              placeholder={t.dnsFilter.importUrlPlaceholder}
+              value={sourcePathInput}
+              onChange={(e) => setSourcePathInput(e.target.value)}
+            />
+            <select
+              className="field-input"
+              style={{ maxWidth: '130px' }}
+              aria-label="Category"
+              value={sourceCat}
+              onChange={(e) => setSourceCat(e.target.value as DnsFilterCategory)}
+            >
+              <option value="custom">Custom</option>
+              <option value="ad">{t.dnsFilter.catAds}</option>
+              <option value="tracker">{t.dnsFilter.catTrackers}</option>
+              <option value="malware">{t.dnsFilter.catMalware}</option>
+              <option value="phishing">{t.dnsFilter.catPhishing}</option>
+              <option value="botnet">{t.dnsFilter.catBotnet}</option>
+            </select>
+            {tauri && (
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  const f = await pickBlocklistFile();
+                  if (f) setSourcePathInput(f);
+                }}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                <span>{t.dnsFilter.browseListBtn}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={!tauri || dnsBusy || !sourcePathInput.trim()}
+              onClick={async () => {
+                setDnsErr(null);
+                setDnsMsg(null);
+                setDnsBusy(true);
+                try {
+                  await onImportBlocklistSource(sourceNameInput, sourcePathInput, sourceCat);
+                  setSourceNameInput('');
+                  setSourcePathInput('');
+                  setDnsMsg(t.dnsFilter.feedsUpdatedMsg);
+                } catch (err) {
+                  setDnsErr(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setDnsBusy(false);
+                }
+              }}
+            >
+              <span>{t.dnsFilter.importBtn}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="stack-md">
+          <span className="field-label">{t.dnsFilter.statsTitle}</span>
+          <div className="btn-row">
+            <span className="chip mono">
+              {t.dnsFilter.statQueries}: {dnsFilterState.stats.totalQueries}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.statBlocked}: {dnsFilterState.stats.totalBlocked}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.catAds}: {dnsFilterState.stats.ads}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.catTrackers}: {dnsFilterState.stats.trackers}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.catMalware}: {dnsFilterState.stats.malware}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.catPhishing}: {dnsFilterState.stats.phishing}
+            </span>
+            <span className="chip mono">
+              {t.dnsFilter.catBotnet}: {dnsFilterState.stats.botnet}
+            </span>
+          </div>
+        </div>
+
+        <div className="stack-md">
+          <span className="field-label">{t.dnsFilter.testTitle}</span>
+          <div className="btn-row">
+            <input
+              type="text"
+              className="field-input mono"
+              style={{ maxWidth: '280px' }}
+              placeholder={t.dnsFilter.testPlaceholder}
+              aria-label={t.dnsFilter.testPlaceholder}
+              value={testDomainInput}
+              onChange={(e) => setTestDomainInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={!testDomainInput.trim()}
+              onClick={async () => {
+                const res = await testDnsFilter(testDomainInput.trim());
+                setTestResult(res);
+              }}
+            >
+              <span>{t.dnsFilter.testBtn}</span>
+            </button>
+          </div>
+          {testResult && (
+            <div className="alert-ok" role="status">
+              <strong className="mono">{testResult.domain}</strong> — {testResult.detail}
+            </div>
+          )}
+        </div>
+
+        <div className="stack-md">
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '12px',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span className="field-label">{t.dnsFilter.logTitle}</span>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void onUpdateDnsFilterPolicy({
+                    ...df,
+                    logBlockedDomains: !df.logBlockedDomains,
+                  })
+                }
+              >
+                {t.dnsFilter.logToggleLabel}: {df.logBlockedDomains ? t.common.yes : t.common.no}
+              </button>
+              <button type="button" className="btn" onClick={() => void onClearDnsFilterLog()}>
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{t.dnsFilter.clearLogBtn}</span>
+              </button>
+              <button type="button" className="btn" onClick={() => void onResetDnsFilterStats()}>
+                <span>{t.dnsFilter.resetStatsBtn}</span>
+              </button>
+            </div>
+          </div>
+
+          {dnsFilterState.recentBlocked.length === 0 ? (
+            <p className="muted-text">{t.dnsFilter.emptyLog}</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="stability-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Domain</th>
+                    <th>Category</th>
+                    <th>Rule</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dnsFilterState.recentBlocked.slice(0, 20).map((ev, idx) => (
+                    <tr key={`${ev.timestampUnix}-${ev.domain}-${idx}`}>
+                      <td className="mono">{formatClockTime(ev.timestampUnix)}</td>
+                      <td className="mono">{ev.domain}</td>
+                      <td>
+                        <span className="chip">{ev.category}</span>
+                      </td>
+                      <td className="mono">{ev.sourceLabel}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {dnsErr && (
+          <div className="alert-error" role="alert">
+            {dnsErr}
+          </div>
+        )}
+        {dnsMsg && <div className="alert-ok">{dnsMsg}</div>}
+      </article>
 
       <article className="warning-box stack-md">
         <div

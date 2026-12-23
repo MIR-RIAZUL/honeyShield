@@ -1,6 +1,7 @@
 import {
   Activity,
   BarChart3,
+  GitBranch,
   HelpCircle,
   LayoutDashboard,
   Server,
@@ -18,7 +19,8 @@ export type ScreenId =
   | 'protection'
   | 'settings'
   | 'diagnostics'
-  | 'help';
+  | 'help'
+  | 'split';
 
 export const SCREEN_ORDER: ScreenId[] = [
   'dashboard',
@@ -28,6 +30,7 @@ export const SCREEN_ORDER: ScreenId[] = [
   'settings',
   'diagnostics',
   'help',
+  'split',
 ];
 
 interface SidebarProps {
@@ -47,6 +50,7 @@ export function Sidebar({ activeScreen, onSelectScreen, locale }: SidebarProps) 
     { id: 'settings', label: t.nav.settings, icon: Settings, shortcut: '5' },
     { id: 'diagnostics', label: t.nav.diagnostics, icon: Activity, shortcut: '6' },
     { id: 'help', label: t.nav.help, icon: HelpCircle, shortcut: '7' },
+    { id: 'split', label: t.nav.split, icon: GitBranch, shortcut: '8' },
   ];
 
   const handleNavKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {

@@ -1,18 +1,20 @@
 use std::ffi::c_void;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use honeyshield_core::CidrPrefix;
+use honeyshield_core::{list_active_adapter_dns, CidrPrefix};
 use honeyshield_shared::{DnsLeakMode, ProtectionPolicy};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FreeLibrary, ERROR_OBJECT_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-    CreateUnicastIpAddressEntry, GetIfEntry2, GetIpInterfaceEntry, GetUnicastIpAddressEntry,
+    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetIfEntry2,
+    GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressEntry, GetUnicastIpAddressTable,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
     NotifyIpInterfaceChange, SetIpInterfaceEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{
     IfOperStatusUp, MediaConnectStateConnected, NET_LUID_LH,
@@ -214,6 +216,199 @@ pub unsafe fn add_route(luid: NET_LUID_LH, prefix: CidrPrefix) -> Result<(), Str
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PhysicalUplinkInfo {
+    pub if_index: u32,
+    pub luid_val: u64,
+    pub gateway_v4: Option<Ipv4Addr>,
+    pub local_v4: Option<Ipv4Addr>,
+    pub dns_v4: Vec<Ipv4Addr>,
+}
+
+/// Discovers the lowest-metric physical IPv4 uplink (`0.0.0.0/0` route with valid gateway),
+/// excluding the HoneyShield tunnel LUID so split direct routes & bypass proxy bind accurately.
+pub fn discover_physical_uplink(exclude_luid_val: u64) -> Option<PhysicalUplinkInfo> {
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+
+        let mut best: Option<(u32, u64, u32, Ipv4Addr)> = None;
+        for row in rows {
+            if row.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            if row.InterfaceLuid.Value == 0 || row.InterfaceLuid.Value == exclude_luid_val {
+                continue;
+            }
+            if row.NextHop.si_family != AF_INET {
+                continue;
+            }
+            let gw = Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+            if gw.is_unspecified() {
+                continue;
+            }
+            let mut if_row: MIB_IF_ROW2 = std::mem::zeroed();
+            if_row.InterfaceLuid = row.InterfaceLuid;
+            if GetIfEntry2(&mut if_row) != 0 || if_row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let cand = (
+                row.Metric,
+                row.InterfaceLuid.Value,
+                if_row.InterfaceIndex,
+                gw,
+            );
+            if best.as_ref().is_none_or(|b| cand.0 < b.0) {
+                best = Some(cand);
+            }
+        }
+        FreeMibTable(table.cast());
+
+        let (_, luid_val, if_index, gw) = best?;
+
+        let mut local_v4 = None;
+        let mut addr_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        if GetUnicastIpAddressTable(AF_INET, &mut addr_table) == 0 && !addr_table.is_null() {
+            let acount = (*addr_table).NumEntries as usize;
+            let arows = std::slice::from_raw_parts((*addr_table).Table.as_ptr(), acount);
+            for ar in arows {
+                if ar.InterfaceLuid.Value == luid_val && ar.Address.si_family == AF_INET {
+                    let ip = Ipv4Addr::from(ar.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        local_v4 = Some(ip);
+                        break;
+                    }
+                }
+            }
+            FreeMibTable(addr_table.cast());
+        }
+
+        let mut dns_v4 = Vec::new();
+        if let Ok(adapters) = list_active_adapter_dns() {
+            for ad in adapters {
+                if !ad.friendly_name.eq_ignore_ascii_case("HoneyShield") {
+                    for d in ad.dns_servers {
+                        if let IpAddr::V4(v4) = d {
+                            if !dns_v4.contains(&v4) {
+                                dns_v4.push(v4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(PhysicalUplinkInfo {
+            if_index,
+            luid_val,
+            gateway_v4: Some(gw),
+            local_v4,
+            dns_v4,
+        })
+    }
+}
+
+pub unsafe fn interface_if_index_and_ipv4(luid: NET_LUID_LH) -> (Option<u32>, Option<Ipv4Addr>) {
+    let mut if_row: MIB_IF_ROW2 = std::mem::zeroed();
+    if_row.InterfaceLuid = luid;
+    let if_idx = if GetIfEntry2(&mut if_row) == 0 {
+        Some(if_row.InterfaceIndex)
+    } else {
+        None
+    };
+
+    let mut local_v4 = None;
+    let mut addr_table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if GetUnicastIpAddressTable(AF_INET, &mut addr_table) == 0 && !addr_table.is_null() {
+        let acount = (*addr_table).NumEntries as usize;
+        let arows = std::slice::from_raw_parts((*addr_table).Table.as_ptr(), acount);
+        for ar in arows {
+            if ar.InterfaceLuid.Value == luid.Value && ar.Address.si_family == AF_INET {
+                local_v4 = Some(Ipv4Addr::from(
+                    ar.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                ));
+                break;
+            }
+        }
+        FreeMibTable(addr_table.cast());
+    }
+    (if_idx, local_v4)
+}
+
+pub unsafe fn add_split_route(
+    luid_val: u64,
+    next_hop_v4: Option<Ipv4Addr>,
+    prefix: CidrPrefix,
+) -> Result<(), String> {
+    let mut luid: NET_LUID_LH = std::mem::zeroed();
+    luid.Value = luid_val;
+    let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+    InitializeIpForwardEntry(&mut row);
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.PrefixLength = prefix.prefix_len;
+    match prefix.addr {
+        IpAddr::V4(v4) => {
+            row.DestinationPrefix.Prefix.si_family = AF_INET;
+            row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+            row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                u32::from_ne_bytes(v4.octets());
+            row.NextHop.si_family = AF_INET;
+            if let Some(nh) = next_hop_v4 {
+                row.NextHop.Ipv4.sin_family = AF_INET;
+                row.NextHop.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(nh.octets());
+            }
+        }
+        IpAddr::V6(v6) => {
+            row.DestinationPrefix.Prefix.si_family = AF_INET6;
+            row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+            row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = v6.octets();
+            row.NextHop.si_family = AF_INET6;
+        }
+    }
+    row.Metric = 0;
+    let err = CreateIpForwardEntry2(&row);
+    if err != 0 && err != ERROR_OBJECT_ALREADY_EXISTS {
+        return Err(format!(
+            "CreateIpForwardEntry2(split {}/{}) failed: Win32 {err}",
+            prefix.addr, prefix.prefix_len
+        ));
+    }
+    Ok(())
+}
+
+pub unsafe fn delete_split_route(luid_val: u64, next_hop_v4: Option<Ipv4Addr>, prefix: CidrPrefix) {
+    let mut luid: NET_LUID_LH = std::mem::zeroed();
+    luid.Value = luid_val;
+    let mut row: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+    InitializeIpForwardEntry(&mut row);
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.PrefixLength = prefix.prefix_len;
+    match prefix.addr {
+        IpAddr::V4(v4) => {
+            row.DestinationPrefix.Prefix.si_family = AF_INET;
+            row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+            row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr =
+                u32::from_ne_bytes(v4.octets());
+            row.NextHop.si_family = AF_INET;
+            if let Some(nh) = next_hop_v4 {
+                row.NextHop.Ipv4.sin_family = AF_INET;
+                row.NextHop.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(nh.octets());
+            }
+        }
+        IpAddr::V6(v6) => {
+            row.DestinationPrefix.Prefix.si_family = AF_INET6;
+            row.DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+            row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte = v6.octets();
+            row.NextHop.si_family = AF_INET6;
+        }
+    }
+    let _ = DeleteIpForwardEntry2(&row);
 }
 
 /// Checks if the interface LUID still exists and has operational + connected media status.

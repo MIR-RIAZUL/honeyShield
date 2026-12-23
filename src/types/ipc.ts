@@ -135,6 +135,16 @@ export interface ServiceStatusSnapshot {
   tunnelPingMs: number | null;
   tunnelJitterMs: number | null;
   tunnelLossPct: number | null;
+  splitTunnelActive?: boolean;
+  splitDirectRoutesCount?: number;
+  splitAppLocksCount?: number;
+  bypassProxyListening?: string | null;
+  tunnelProxyListening?: string | null;
+  dnsFilterActive?: boolean;
+  dnsFilterPaused?: boolean;
+  dnsFilterFailOpen?: boolean;
+  dnsFilterStatusNote?: string | null;
+  dnsBlockedTotal?: number;
   engineWired: boolean;
   note: string;
 }
@@ -330,4 +340,135 @@ export interface PublicIpResult {
 export interface ThroughputSample {
   rxBps: number;
   txBps: number;
+}
+
+export type SplitAppMode = 'disabled' | 'exclude_apps' | 'include_apps';
+export type SplitRouteAction = 'direct' | 'tunnel';
+
+export interface AppSplitRule {
+  exePath: string;
+  displayName: string;
+  enabled: boolean;
+}
+
+export interface RouteSplitRule {
+  id: string;
+  target: string;
+  action: SplitRouteAction;
+  enabled: boolean;
+  note: string | null;
+}
+
+export interface SplitTunnelPolicy {
+  enabled: boolean;
+  appMode: SplitAppMode;
+  allowBypassUnderKillSwitch: boolean;
+  proxyEnabled: boolean;
+  bypassPort: number;
+  tunnelProxyPort: number;
+  appRules: AppSplitRule[];
+  routeRules: RouteSplitRule[];
+}
+
+export interface InstalledAppInfo {
+  displayName: string;
+  exePath: string;
+  source: string;
+}
+
+export interface SplitConflictWarning {
+  severity: string;
+  message: string;
+}
+
+export interface GamePresetOutcome {
+  policy: SplitTunnelPolicy;
+  addedNotes: string[];
+}
+
+export type DnsFilterCategory =
+  | 'malware'
+  | 'phishing'
+  | 'botnet'
+  | 'tracker'
+  | 'ad'
+  | 'adult'
+  | 'social'
+  | 'custom';
+
+export interface DnsFilterCategories {
+  ads: boolean;
+  trackers: boolean;
+  malware: boolean;
+  phishing: boolean;
+  botnet: boolean;
+  adult: boolean;
+  social: boolean;
+}
+
+export interface CustomBlocklistSource {
+  id: string;
+  name: string;
+  source: string;
+  category: DnsFilterCategory;
+  enabled: boolean;
+  domainCount: number;
+  lastUpdatedUnix: number | null;
+  lastError: string | null;
+}
+
+export interface DnsFilterPolicy {
+  enabled: boolean;
+  paused: boolean;
+  logBlockedDomains: boolean;
+  categories: DnsFilterCategories;
+  allowlist: string[];
+  customBlockDomains: string[];
+  customSources: CustomBlocklistSource[];
+}
+
+export interface DnsCategoryCounts {
+  ads: number;
+  trackers: number;
+  malware: number;
+  phishing: number;
+  botnet: number;
+  adult: number;
+  social: number;
+  custom: number;
+  totalBlocked: number;
+  totalQueries: number;
+}
+
+export interface BlockedDnsEvent {
+  timestampUnix: number;
+  domain: string;
+  category: DnsFilterCategory;
+  sourceLabel: string;
+}
+
+export interface DnsFilterSnapshot {
+  policy: DnsFilterPolicy;
+  stats: DnsCategoryCounts;
+  failOpenActive: boolean;
+  failOpenReason: string | null;
+  listenerAddr: string | null;
+  loadedRuleCount: number;
+  recentBlocked: BlockedDnsEvent[];
+}
+
+export interface DnsFilterTestResult {
+  domain: string;
+  decision: string;
+  category: DnsFilterCategory | null;
+  matchedRule: string | null;
+  detail: string;
+}
+
+export interface BuiltInBlocklistFeed {
+  id: string;
+  name: string;
+  category: DnsFilterCategory;
+  url: string;
+  license: string;
 }

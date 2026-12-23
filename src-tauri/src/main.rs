@@ -11,17 +11,21 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use diagnostics::{run_full_leak_diagnostics, run_hidden_curl, LeakDiagnosticsReport};
 use honeyshield_core::config::{GeneratedKeypair, ManualConfigInput};
 use honeyshield_core::{
-    apply_tunnel_overrides, build_config_text, export_usage_csv, generate_keypair_base64,
+    apply_game_split_preset, apply_tunnel_overrides, build_config_text, detect_split_conflicts,
+    discover_installed_apps, export_usage_csv, generate_keypair_base64, load_blocklist_source,
     parse_config_summary, preset_bundle, probe_icmp_host, probe_path_mtu, probe_wifi_state,
-    rank_smart_connect, read_process_working_set_kb, ConfigSummary, ConfigValidationError,
+    rank_smart_connect, read_process_working_set_kb, BuiltInBlocklistFeed, ConfigSummary,
+    ConfigValidationError, DnsFilterDecision, DnsFilterMatcher, DnsFilterStore, InstalledAppInfo,
     MtuProbeResult, ProfileMetadata, ProfileMetadataPatch, ProfileStore, SecurityPresetId,
-    SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore, StabilityEventKind,
-    UsageStatsSnapshot, UsageStatsStore, WifiNetworkSnapshot, WifiPolicy, WifiPolicyStore,
+    SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore, SplitConflictWarning,
+    SplitTunnelStore, StabilityEventKind, UsageStatsSnapshot, UsageStatsStore, WifiNetworkSnapshot,
+    WifiPolicy, WifiPolicyStore, BUILT_IN_FEEDS,
 };
 use honeyshield_shared::{
-    ConnectionState, DiagnosticsSnapshot, EmergencyRestoreReport, IpcErrorCode, IpcRequest,
-    IpcResponse, PingProbeResult, ProtectionPolicy, SensitiveString, ServiceLogEntry,
-    ServiceStatusSnapshot,
+    ConnectionState, CustomBlocklistSource, DiagnosticsSnapshot, DnsBlocklistChunkEntry,
+    DnsFilterCategory, DnsFilterPolicy, DnsFilterSnapshot, DnsFilterTestResult,
+    EmergencyRestoreReport, IpcErrorCode, IpcRequest, IpcResponse, PingProbeResult,
+    ProtectionPolicy, SensitiveString, ServiceLogEntry, ServiceStatusSnapshot, SplitTunnelPolicy,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WindowEvent};
@@ -713,6 +717,372 @@ async fn remove_trusted_ssid(ssid: String) -> Result<WifiPolicy, String> {
     .map_err(|e| format!("Remove Wi-Fi failed: {e}"))?
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GamePresetOutcome {
+    policy: SplitTunnelPolicy,
+    added_notes: Vec<String>,
+}
+
+fn push_dns_chunks_to_service(
+    entries: &[DnsBlocklistChunkEntry],
+) -> Result<DnsFilterSnapshot, String> {
+    if entries.is_empty() {
+        return match pipe_client::send_ipc_request(&IpcRequest::UploadDnsBlocklistChunk {
+            reset: true,
+            commit: true,
+            entries: Vec::new(),
+        })? {
+            IpcResponse::DnsFilterState(s) => Ok(*s),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected DNS chunk response.".into()),
+        };
+    }
+
+    let total_chunks = entries.chunks(300).count();
+    let mut last_snap = None;
+    for (idx, chunk) in entries.chunks(300).enumerate() {
+        let reset = idx == 0;
+        let commit = idx + 1 == total_chunks;
+        match pipe_client::send_ipc_request(&IpcRequest::UploadDnsBlocklistChunk {
+            reset,
+            commit,
+            entries: chunk.to_vec(),
+        })? {
+            IpcResponse::DnsFilterState(s) => last_snap = Some(*s),
+            IpcResponse::Error { message, .. } => return Err(message),
+            _ => return Err("Unexpected DNS chunk response.".into()),
+        }
+    }
+    last_snap.ok_or_else(|| "Missing DNS snapshot after upload.".to_string())
+}
+
+#[tauri::command]
+async fn get_split_tunnel_policy() -> Result<SplitTunnelPolicy, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(IpcResponse::SplitTunnelPolicy(p)) =
+            pipe_client::send_ipc_request(&IpcRequest::GetSplitTunnelPolicy)
+        {
+            return Ok(p);
+        }
+        Ok(SplitTunnelStore::default_user_store()?.load())
+    })
+    .await
+    .map_err(|e| format!("Split tunnel policy load failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_split_tunnel_policy(policy: SplitTunnelPolicy) -> Result<SplitTunnelPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SplitTunnelStore::default_user_store()?;
+        store.save(&policy)?;
+        if let Ok(resp) = pipe_client::send_ipc_request(&IpcRequest::SetSplitTunnelPolicy {
+            policy: policy.clone(),
+        }) {
+            match resp {
+                IpcResponse::SplitTunnelPolicy(p) => return Ok(p),
+                IpcResponse::Error { message, .. } => return Err(message),
+                _ => {}
+            }
+        }
+        Ok(policy)
+    })
+    .await
+    .map_err(|e| format!("Split tunnel policy save failed: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_game_split_preset_cmd() -> Result<GamePresetOutcome, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let store = SplitTunnelStore::default_user_store()?;
+        let mut pol = match pipe_client::send_ipc_request(&IpcRequest::GetSplitTunnelPolicy) {
+            Ok(IpcResponse::SplitTunnelPolicy(p)) => p,
+            _ => store.load(),
+        };
+        let added_notes = apply_game_split_preset(&mut pol);
+        store.save(&pol)?;
+        if let Ok(IpcResponse::SplitTunnelPolicy(saved)) =
+            pipe_client::send_ipc_request(&IpcRequest::SetSplitTunnelPolicy {
+                policy: pol.clone(),
+            })
+        {
+            pol = saved;
+        }
+        Ok(GamePresetOutcome {
+            policy: pol,
+            added_notes,
+        })
+    })
+    .await
+    .map_err(|e| format!("Game preset failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
+    tauri::async_runtime::spawn_blocking(discover_installed_apps)
+        .await
+        .map_err(|e| format!("App discovery failed: {e}"))
+}
+
+#[tauri::command]
+fn check_split_conflicts(
+    split: SplitTunnelPolicy,
+    protection: ProtectionPolicy,
+) -> Vec<SplitConflictWarning> {
+    detect_split_conflicts(&split, &protection)
+}
+
+#[tauri::command]
+fn pick_split_exe_file() -> Option<String> {
+    win_helpers::pick_open_file_path("*.exe", "Windows Application")
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_blocklist_file() -> Option<String> {
+    win_helpers::pick_open_file_path("*.txt;*.hosts;*.list", "DNS Blocklist")
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_builtin_dns_feeds() -> Vec<BuiltInBlocklistFeed> {
+    BUILT_IN_FEEDS.to_vec()
+}
+
+#[tauri::command]
+async fn get_dns_filter_state() -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(IpcResponse::DnsFilterState(s)) =
+            pipe_client::send_ipc_request(&IpcRequest::GetDnsFilterState)
+        {
+            return Ok(*s);
+        }
+        let store = DnsFilterStore::default_user_store()?;
+        let cached = store.load();
+        let entries = DnsFilterStore::flatten_entries(&cached);
+        let matcher = DnsFilterMatcher::build(&cached.policy, &entries);
+        Ok(DnsFilterSnapshot {
+            loaded_rule_count: matcher.total_rules_loaded(),
+            policy: cached.policy,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| format!("DNS filter load failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_dns_filter_policy(policy: DnsFilterPolicy) -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = DnsFilterStore::default_user_store()?;
+        let mut cached = store.load();
+        cached.policy = policy.clone();
+        store.save(&cached)?;
+        let entries = DnsFilterStore::flatten_entries(&cached);
+
+        if let Ok(resp) = pipe_client::send_ipc_request(&IpcRequest::SetDnsFilterPolicy {
+            policy: policy.clone(),
+        }) {
+            match resp {
+                IpcResponse::DnsFilterState(s) => {
+                    let _ = push_dns_chunks_to_service(&entries);
+                    if let Ok(IpcResponse::DnsFilterState(latest)) =
+                        pipe_client::send_ipc_request(&IpcRequest::GetDnsFilterState)
+                    {
+                        return Ok(*latest);
+                    }
+                    return Ok(*s);
+                }
+                IpcResponse::Error { message, .. } => return Err(message),
+                _ => {}
+            }
+        }
+        let matcher = DnsFilterMatcher::build(&policy, &entries);
+        Ok(DnsFilterSnapshot {
+            loaded_rule_count: matcher.total_rules_loaded(),
+            policy,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| format!("DNS filter update failed: {e}"))?
+}
+
+#[tauri::command]
+async fn refresh_builtin_dns_feeds() -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let store = DnsFilterStore::default_user_store()?;
+        let mut cached = store.load();
+        for feed in BUILT_IN_FEEDS {
+            if let Ok(domains) = load_blocklist_source(feed.url) {
+                if !domains.is_empty() {
+                    cached.feed_domains.insert(feed.id.to_string(), domains);
+                }
+            }
+        }
+        store.save(&cached)?;
+        let entries = DnsFilterStore::flatten_entries(&cached);
+        if pipe_client::send_ipc_request(&IpcRequest::GetDnsFilterState).is_ok() {
+            return push_dns_chunks_to_service(&entries);
+        }
+        let matcher = DnsFilterMatcher::build(&cached.policy, &entries);
+        Ok(DnsFilterSnapshot {
+            loaded_rule_count: matcher.total_rules_loaded(),
+            policy: cached.policy,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| format!("Open blocklist update failed: {e}"))?
+}
+
+#[tauri::command]
+async fn import_custom_blocklist_source(
+    name: String,
+    source: String,
+    category: DnsFilterCategory,
+) -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let domains = load_blocklist_source(&source)?;
+        if domains.is_empty() {
+            return Err("No valid domain entries were found in the supplied blocklist.".into());
+        }
+        let store = DnsFilterStore::default_user_store()?;
+        let mut cached = store.load();
+        let src_id = format!("custom-{}", now_unix());
+        cached.feed_domains.insert(src_id.clone(), domains.clone());
+        cached.policy.custom_sources.push(CustomBlocklistSource {
+            id: src_id,
+            name: if name.trim().is_empty() {
+                source.trim().to_string()
+            } else {
+                name.trim().to_string()
+            },
+            source: source.trim().to_string(),
+            category,
+            enabled: true,
+            domain_count: domains.len() as u32,
+            last_updated_unix: Some(now_unix()),
+            last_error: None,
+        });
+        store.save(&cached)?;
+        let entries = DnsFilterStore::flatten_entries(&cached);
+        if let Ok(IpcResponse::DnsFilterState(_)) =
+            pipe_client::send_ipc_request(&IpcRequest::SetDnsFilterPolicy {
+                policy: cached.policy.clone(),
+            })
+        {
+            return push_dns_chunks_to_service(&entries);
+        }
+        let matcher = DnsFilterMatcher::build(&cached.policy, &entries);
+        Ok(DnsFilterSnapshot {
+            loaded_rule_count: matcher.total_rules_loaded(),
+            policy: cached.policy,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| format!("Custom blocklist import failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_dns_filter_log() -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match pipe_client::send_ipc_request(&IpcRequest::ClearDnsFilterLog)? {
+            IpcResponse::DnsFilterState(s) => Ok(*s),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected DNS log clear response.".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("DNS log clear failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reset_dns_filter_stats() -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match pipe_client::send_ipc_request(&IpcRequest::ResetDnsFilterStats)? {
+            IpcResponse::DnsFilterState(s) => Ok(*s),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected DNS stats reset response.".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("DNS stats reset failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reset_dns_fail_open() -> Result<DnsFilterSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match pipe_client::send_ipc_request(&IpcRequest::ResetDnsFailOpen)? {
+            IpcResponse::DnsFilterState(s) => Ok(*s),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected fail-open reset response.".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("DNS fail-open reset failed: {e}"))?
+}
+
+#[tauri::command]
+async fn test_dns_filter(domain: String) -> Result<DnsFilterTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(IpcResponse::DnsFilterTest(r)) =
+            pipe_client::send_ipc_request(&IpcRequest::TestDnsFilter {
+                domain: domain.clone(),
+            })
+        {
+            return Ok(r);
+        }
+        let store = DnsFilterStore::default_user_store()?;
+        let cached = store.load();
+        let entries = DnsFilterStore::flatten_entries(&cached);
+        let matcher = DnsFilterMatcher::build(&cached.policy, &entries);
+        Ok(match matcher.evaluate(&domain) {
+            DnsFilterDecision::AllowedByAllowlist { matched_rule } => DnsFilterTestResult {
+                domain,
+                decision: "allowed_allowlist".into(),
+                category: None,
+                matched_rule: Some(matched_rule.clone()),
+                detail: format!("Allowed by allowlist rule '{matched_rule}'."),
+            },
+            DnsFilterDecision::Blocked {
+                category,
+                matched_rule,
+            } => DnsFilterTestResult {
+                domain,
+                decision: "blocked".into(),
+                category: Some(category),
+                matched_rule: Some(matched_rule.clone()),
+                detail: format!("Blocked ({category:?}) by '{matched_rule}'."),
+            },
+            DnsFilterDecision::PausedPassThrough => DnsFilterTestResult {
+                domain,
+                decision: "paused".into(),
+                category: None,
+                matched_rule: None,
+                detail: "Filtering paused.".into(),
+            },
+            DnsFilterDecision::DisabledPassThrough => DnsFilterTestResult {
+                domain,
+                decision: "disabled".into(),
+                category: None,
+                matched_rule: None,
+                detail: "DNS filtering is off.".into(),
+            },
+            DnsFilterDecision::PassThrough => DnsFilterTestResult {
+                domain,
+                decision: "allowed".into(),
+                category: None,
+                matched_rule: None,
+                detail: "No blocklist match.".into(),
+            },
+        })
+    })
+    .await
+    .map_err(|e| format!("DNS filter test failed: {e}"))?
+}
+
 #[tauri::command]
 fn get_startup_enabled() -> bool {
     win_helpers::get_launch_at_login()
@@ -834,6 +1204,22 @@ fn main() {
             set_wifi_policy,
             trust_wifi_ssid,
             remove_trusted_ssid,
+            get_split_tunnel_policy,
+            set_split_tunnel_policy,
+            apply_game_split_preset_cmd,
+            list_installed_apps,
+            check_split_conflicts,
+            pick_split_exe_file,
+            pick_blocklist_file,
+            get_builtin_dns_feeds,
+            get_dns_filter_state,
+            set_dns_filter_policy,
+            refresh_builtin_dns_feeds,
+            import_custom_blocklist_source,
+            clear_dns_filter_log,
+            reset_dns_filter_stats,
+            reset_dns_fail_open,
+            test_dns_filter,
             get_startup_enabled,
             set_startup_enabled,
             set_minimize_to_tray,

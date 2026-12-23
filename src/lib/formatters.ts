@@ -30,3 +30,8 @@ export function formatTimeAgo(unixTs: number | null, nowUnix: number): string | 
   const hrs = Math.floor(mins / 60);
   return `${hrs}h ${mins % 60}m`;
 }
+
+export function formatClockTime(unixTs: number): string {
+  if (!Number.isFinite(unixTs) || unixTs <= 0) return '--:--:--';
+  return new Date(unixTs * 1000).toLocaleTimeString();
+}

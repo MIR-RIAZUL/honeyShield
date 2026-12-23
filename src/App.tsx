@@ -2,34 +2,48 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getDictionary, type Locale } from './i18n';
 import {
+  EMPTY_DNS_FILTER_STATE,
+  EMPTY_SPLIT_POLICY,
   EMPTY_USAGE_STATS,
   applySecurityPreset,
   checkPublicIp,
+  clearDnsFilterLog,
   clearUsageStats,
   connectProfile,
   disconnectTunnel,
   emergencyRestore,
   ensureServiceRunning,
+  getDnsFilterState,
   getProtectionPolicy,
   getRuntimeMetrics,
+  getSplitTunnelPolicy,
   getStartupEnabled,
   getWifiPolicy,
   getWifiStatus,
+  importCustomBlocklistSource,
   isTauriRuntime,
   listProfiles,
   markUiReady,
   probeService,
+  refreshBuiltinDnsFeeds,
   removeTrustedSsid,
+  resetDnsFailOpen,
+  resetDnsFilterStats,
   sendOptInDesktopNotification,
+  setDnsFilterPolicy,
   setMinimizeToTray,
   setProtectionPolicy,
   setSelectedProfileForTray,
+  setSplitTunnelPolicy,
   setStartupEnabled,
   setWifiPolicy,
   smartConnect,
   trustWifiSsid,
 } from './lib/tauriBridge';
 import type {
+  DnsFilterCategory,
+  DnsFilterPolicy,
+  DnsFilterSnapshot,
   EmergencyRestoreReport,
   ProfileMetadata,
   ProtectionPolicy,
@@ -37,6 +51,7 @@ import type {
   RuntimePerformanceMetrics,
   SecurityPresetId,
   SmartConnectScore,
+  SplitTunnelPolicy,
   ThroughputSample,
   UiServiceProbe,
   UsageStatsSnapshot,
@@ -49,6 +64,7 @@ import { DashboardScreen } from './screens/DashboardScreen';
 import { ServersScreen } from './screens/ServersScreen';
 import { StatisticsScreen } from './screens/StatisticsScreen';
 import { ProtectionScreen } from './screens/ProtectionScreen';
+import { SplitTunnelScreen } from './screens/SplitTunnelScreen';
 import {
   SettingsScreen,
   type MotionPreference,
@@ -149,6 +165,11 @@ export function App() {
     return saved === 'true';
   });
   const [runtimeMetrics, setRuntimeMetrics] = useState<RuntimePerformanceMetrics | null>(null);
+  const [splitPolicy, setSplitPolicyState] = useState<SplitTunnelPolicy>(EMPTY_SPLIT_POLICY);
+  const [splitBusy, setSplitBusy] = useState(false);
+  const [splitError, setSplitError] = useState<string | null>(null);
+  const [splitSuccess, setSplitSuccess] = useState<string | null>(null);
+  const [dnsFilterState, setDnsFilterState] = useState<DnsFilterSnapshot>(EMPTY_DNS_FILTER_STATE);
 
   const screenRef = useRef<ScreenId>(screen);
   screenRef.current = screen;
@@ -251,6 +272,8 @@ export function App() {
     void refreshProfiles();
     void refreshWifi();
     void getProtectionPolicy().then(setPolicy).catch(() => {});
+    void getSplitTunnelPolicy().then(setSplitPolicyState).catch(() => {});
+    void getDnsFilterState().then(setDnsFilterState).catch(() => {});
     void getWifiPolicy().then(setWifiPolicyState).catch(() => {});
     void getStartupEnabled().then(setLaunchAtLogin).catch(() => {});
     void setMinimizeToTray(minimizeToTray).catch(() => {});
@@ -337,6 +360,57 @@ export function App() {
     setUsageStats(cleared);
   };
 
+  const handleApplySplitPolicy = async (next: SplitTunnelPolicy) => {
+    setSplitError(null);
+    setSplitSuccess(null);
+    setSplitBusy(true);
+    try {
+      const saved = await setSplitTunnelPolicy(next);
+      setSplitPolicyState(saved);
+      setSplitSuccess(t.split.appliedMsg);
+      await refreshProbe();
+    } catch (err) {
+      setSplitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSplitBusy(false);
+    }
+  };
+
+  const handleUpdateDnsFilterPolicy = async (next: DnsFilterPolicy) => {
+    const snap = await setDnsFilterPolicy(next);
+    setDnsFilterState(snap);
+    await refreshProbe();
+  };
+
+  const handleRefreshDnsFeeds = async () => {
+    const snap = await refreshBuiltinDnsFeeds();
+    setDnsFilterState(snap);
+    await refreshProbe();
+  };
+
+  const handleImportBlocklistSource = async (
+    name: string,
+    source: string,
+    category: DnsFilterCategory,
+  ) => {
+    const snap = await importCustomBlocklistSource(name, source, category);
+    setDnsFilterState(snap);
+    await refreshProbe();
+  };
+
+  const handleClearDnsFilterLog = async () => {
+    setDnsFilterState(await clearDnsFilterLog());
+  };
+
+  const handleResetDnsFilterStats = async () => {
+    setDnsFilterState(await resetDnsFilterStats());
+  };
+
+  const handleResetDnsFailOpen = async () => {
+    setDnsFilterState(await resetDnsFailOpen());
+    await refreshProbe();
+  };
+
   const handleToggleLaunchAtLogin = async (next: boolean) => {
     const saved = await setStartupEnabled(next);
     setLaunchAtLogin(saved);
@@ -366,6 +440,9 @@ export function App() {
   // Refresh diagnostics/stats/logs promptly on tab change and update Settings metrics.
   useEffect(() => {
     void refreshProbe();
+    if (screen === 'protection') {
+      void getDnsFilterState().then(setDnsFilterState).catch(() => {});
+    }
     if (screen === 'settings') {
       void getRuntimeMetrics(probe?.diagnostics?.servicePid ?? null)
         .then(setRuntimeMetrics)
@@ -776,6 +853,26 @@ export function App() {
                 onUpdateWifiPolicy={handleUpdateWifiPolicy}
                 onTrustWifiSsid={handleTrustWifiSsid}
                 onRemoveTrustedSsid={handleRemoveTrustedSsid}
+                dnsFilterState={dnsFilterState}
+                onUpdateDnsFilterPolicy={handleUpdateDnsFilterPolicy}
+                onRefreshDnsFeeds={handleRefreshDnsFeeds}
+                onImportBlocklistSource={handleImportBlocklistSource}
+                onClearDnsFilterLog={handleClearDnsFilterLog}
+                onResetDnsFilterStats={handleResetDnsFilterStats}
+                onResetDnsFailOpen={handleResetDnsFailOpen}
+              />
+            )}
+            {screen === 'split' && (
+              <SplitTunnelScreen
+                locale={locale}
+                probe={probe}
+                protectionPolicy={policy}
+                splitPolicy={splitPolicy}
+                onApplySplitPolicy={handleApplySplitPolicy}
+                onSplitPolicyStateSync={setSplitPolicyState}
+                splitBusy={splitBusy}
+                splitError={splitError}
+                splitSuccess={splitSuccess}
               />
             )}
             {screen === 'settings' && (

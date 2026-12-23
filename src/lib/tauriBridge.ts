@@ -1,9 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  BuiltInBlocklistFeed,
   ConfigSummary,
   ConfigValidationError,
+  DnsFilterCategory,
+  DnsFilterPolicy,
+  DnsFilterSnapshot,
+  DnsFilterTestResult,
   EmergencyRestoreReport,
+  GamePresetOutcome,
   GeneratedKeypair,
+  InstalledAppInfo,
   LeakDiagnosticsReport,
   ManualConfigInput,
   MtuProbeResult,
@@ -15,6 +22,8 @@ import type {
   SecurityPresetId,
   SecurityProfileBundle,
   SmartConnectOutcome,
+  SplitConflictWarning,
+  SplitTunnelPolicy,
   UiServiceProbe,
   UsageStatsSnapshot,
   WifiNetworkSnapshot,
@@ -531,5 +540,172 @@ export function fallbackBrowserValidate(raw: string): ConfigSummary {
     mtu,
     listenPort,
     peers,
+  };
+}
+
+export const EMPTY_SPLIT_POLICY: SplitTunnelPolicy = {
+  enabled: false,
+  appMode: 'disabled',
+  allowBypassUnderKillSwitch: false,
+  proxyEnabled: true,
+  bypassPort: 10808,
+  tunnelProxyPort: 10809,
+  appRules: [],
+  routeRules: [],
+};
+
+export const EMPTY_DNS_FILTER_STATE: DnsFilterSnapshot = {
+  policy: {
+    enabled: false,
+    paused: false,
+    logBlockedDomains: true,
+    categories: {
+      ads: true,
+      trackers: true,
+      malware: true,
+      phishing: true,
+      botnet: true,
+      adult: false,
+      social: false,
+    },
+    allowlist: [],
+    customBlockDomains: [],
+    customSources: [],
+  },
+  stats: {
+    ads: 0,
+    trackers: 0,
+    malware: 0,
+    phishing: 0,
+    botnet: 0,
+    adult: 0,
+    social: 0,
+    custom: 0,
+    totalBlocked: 0,
+    totalQueries: 0,
+  },
+  failOpenActive: false,
+  failOpenReason: null,
+  listenerAddr: null,
+  loadedRuleCount: 0,
+  recentBlocked: [],
+};
+
+export async function getSplitTunnelPolicy(): Promise<SplitTunnelPolicy> {
+  if (isTauriRuntime()) {
+    return invoke<SplitTunnelPolicy>('get_split_tunnel_policy');
+  }
+  return EMPTY_SPLIT_POLICY;
+}
+
+export async function setSplitTunnelPolicy(policy: SplitTunnelPolicy): Promise<SplitTunnelPolicy> {
+  if (!isTauriRuntime()) {
+    return policy;
+  }
+  return invoke<SplitTunnelPolicy>('set_split_tunnel_policy', { policy });
+}
+
+export async function applyGameSplitPreset(): Promise<GamePresetOutcome> {
+  if (!isTauriRuntime()) {
+    return { policy: EMPTY_SPLIT_POLICY, addedNotes: [] };
+  }
+  return invoke<GamePresetOutcome>('apply_game_split_preset_cmd');
+}
+
+export async function listInstalledApps(): Promise<InstalledAppInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<InstalledAppInfo[]>('list_installed_apps');
+  }
+  return [];
+}
+
+export async function checkSplitConflicts(
+  split: SplitTunnelPolicy,
+  protection: ProtectionPolicy,
+): Promise<SplitConflictWarning[]> {
+  if (isTauriRuntime()) {
+    return invoke<SplitConflictWarning[]>('check_split_conflicts', { split, protection });
+  }
+  return [];
+}
+
+export async function pickSplitExeFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_split_exe_file');
+  }
+  return null;
+}
+
+export async function pickBlocklistFile(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_blocklist_file');
+  }
+  return null;
+}
+
+export async function getBuiltinDnsFeeds(): Promise<BuiltInBlocklistFeed[]> {
+  if (isTauriRuntime()) {
+    return invoke<BuiltInBlocklistFeed[]>('get_builtin_dns_feeds');
+  }
+  return [];
+}
+
+export async function getDnsFilterState(): Promise<DnsFilterSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<DnsFilterSnapshot>('get_dns_filter_state');
+  }
+  return EMPTY_DNS_FILTER_STATE;
+}
+
+export async function setDnsFilterPolicy(policy: DnsFilterPolicy): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) {
+    return { ...EMPTY_DNS_FILTER_STATE, policy };
+  }
+  return invoke<DnsFilterSnapshot>('set_dns_filter_policy', { policy });
+}
+
+export async function refreshBuiltinDnsFeeds(): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error('Downloading open blocklist feeds requires Windows Tauri runtime.');
+  }
+  return invoke<DnsFilterSnapshot>('refresh_builtin_dns_feeds');
+}
+
+export async function importCustomBlocklistSource(
+  name: string,
+  source: string,
+  category: DnsFilterCategory,
+): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error('Importing custom blocklist sources requires Windows Tauri runtime.');
+  }
+  return invoke<DnsFilterSnapshot>('import_custom_blocklist_source', { name, source, category });
+}
+
+export async function clearDnsFilterLog(): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) return EMPTY_DNS_FILTER_STATE;
+  return invoke<DnsFilterSnapshot>('clear_dns_filter_log');
+}
+
+export async function resetDnsFilterStats(): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) return EMPTY_DNS_FILTER_STATE;
+  return invoke<DnsFilterSnapshot>('reset_dns_filter_stats');
+}
+
+export async function resetDnsFailOpen(): Promise<DnsFilterSnapshot> {
+  if (!isTauriRuntime()) return EMPTY_DNS_FILTER_STATE;
+  return invoke<DnsFilterSnapshot>('reset_dns_fail_open');
+}
+
+export async function testDnsFilter(domain: string): Promise<DnsFilterTestResult> {
+  if (isTauriRuntime()) {
+    return invoke<DnsFilterTestResult>('test_dns_filter', { domain });
+  }
+  return {
+    domain,
+    decision: 'disabled',
+    category: null,
+    matchedRule: null,
+    detail: 'DNS filtering rules run live inside HoneyShieldService on Windows.',
   };
 }
