@@ -411,7 +411,7 @@ fn resolve_peer_endpoints(
                 return Err((
                     EngineErrorCode::EndpointDnsFailed,
                     format!(
-                        "Failed resolving endpoint {}",
+                        "Could not resolve endpoint {} (DNS blocked or hostname unreachable).",
                         redact_endpoint(&peer.endpoint_host, peer.endpoint_port)
                     ),
                 ));
@@ -833,6 +833,26 @@ fn bring_up_tunnel(
 
     // Snapshot physical NIC uplink BEFORE WireGuard adds 0.0.0.0/0 metric 0.
     let phys_uplink = discover_physical_uplink(0);
+    if phys_uplink.is_none() {
+        let any_up = list_active_adapter_dns()
+            .map(|ads| {
+                ads.iter()
+                    .any(|a| !a.friendly_name.eq_ignore_ascii_case("HoneyShield"))
+            })
+            .unwrap_or(false);
+        let loopback_only = cfg.peers.iter().all(|p| {
+            p.endpoint_host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !any_up && !loopback_only {
+            return Err((
+                EngineErrorCode::EndpointDnsFailed,
+                "No active network connection detected (Wi-Fi and Ethernet are offline). Reconnect to a network and try again."
+                    .to_string(),
+            ));
+        }
+    }
 
     update_phase("Resolving peer endpoint...");
     let resolved = resolve_peer_endpoints(&cfg)?;

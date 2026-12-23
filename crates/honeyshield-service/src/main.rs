@@ -36,8 +36,8 @@ mod windows_app {
 
     use crate::ipc_server::run_pipe_server;
     use crate::service_mgr::{
-        emergency_restore_system, ensure_service_running, install_service, uninstall_service,
-        SERVICE_NAME,
+        emergency_restore_system, ensure_service_running, install_service, stop_service,
+        uninstall_service, SERVICE_NAME,
     };
     use crate::tunnel_supervisor::{SupervisorCmd, TunnelSupervisor};
     use crate::wfp_cleanup::cleanup_honeyshield_wfp;
@@ -153,6 +153,7 @@ mod windows_app {
             "ensure-running" => {
                 ensure_service_running().map(|()| println!("{SERVICE_NAME} is running."))
             }
+            "stop" => stop_service().map(|()| println!("Stopped {SERVICE_NAME}.")),
             "uninstall" => uninstall_service()
                 .map(|()| println!("Uninstalled {SERVICE_NAME} and cleaned WFP state.")),
             "cleanup-firewall" => cleanup_honeyshield_wfp().map(|r| {

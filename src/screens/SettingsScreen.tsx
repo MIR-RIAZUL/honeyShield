@@ -27,6 +27,8 @@ interface SettingsScreenProps {
   onChangeMotion: (motion: MotionPreference) => void;
   launchAtLogin: boolean;
   onToggleLaunchAtLogin: (next: boolean) => Promise<void>;
+  autoConnectLaunch: boolean;
+  onToggleAutoConnectLaunch: (next: boolean) => void;
   minimizeToTray: boolean;
   onToggleMinimizeToTray: (next: boolean) => void;
   desktopNotifications: boolean;
@@ -50,6 +52,8 @@ export function SettingsScreen({
   onChangeMotion,
   launchAtLogin,
   onToggleLaunchAtLogin,
+  autoConnectLaunch,
+  onToggleAutoConnectLaunch,
   minimizeToTray,
   onToggleMinimizeToTray,
   desktopNotifications,
@@ -198,6 +202,28 @@ export function SettingsScreen({
               disabled={!tauri}
               aria-pressed={launchAtLogin}
               onClick={() => void onToggleLaunchAtLogin(true)}
+            >
+              {t.common.yes}
+            </button>
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <span>{t.settings.autoConnectLaunchLabel}</span>
+          <div className="segmented" role="group" aria-label={t.settings.autoConnectLaunchLabel}>
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={!autoConnectLaunch}
+              onClick={() => onToggleAutoConnectLaunch(false)}
+            >
+              {t.common.no}
+            </button>
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={autoConnectLaunch}
+              onClick={() => onToggleAutoConnectLaunch(true)}
             >
               {t.common.yes}
             </button>

@@ -68,7 +68,7 @@ export async function probeService(
     error: 'Browser preview mode (Tauri desktop IPC requires running under Windows Tauri host).',
     os: 'windows',
     arch: 'x86_64',
-    appVersion: '0.1.0',
+    appVersion: '1.0.0',
   };
 }
 

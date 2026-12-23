@@ -51,7 +51,7 @@ export const en = {
     disconnectBtn: 'Disconnect',
     startServiceBtn: 'Start Privileged Service (UAC)',
     serviceNeededNotice:
-      'HoneyShieldService is offline. Approve one UAC elevation prompt to install/start the LocalSystem tunnel service.',
+      'HoneyShieldService is offline. Approve one UAC prompt to start the LocalSystem tunnel service (or click Emergency Restore if internet is blocked).',
     noProfilesNotice: 'No VPN profiles saved yet. Import a WireGuard configuration on Servers / Configs first.',
     selectedProfileLabel: 'Selected Profile',
     durationLabel: 'Duration',
@@ -254,7 +254,7 @@ export const en = {
   },
   settings: {
     title: 'Settings',
-    subtitle: 'Appearance, accessibility, startup, defaults, Store update policy, and local data controls.',
+    subtitle: 'Appearance, accessibility, startup, defaults, update policy, and local data controls.',
     appearanceSection: 'Display & Accessibility',
     themeLabel: 'Color Theme',
     themeAuto: 'Auto (System)',
@@ -269,6 +269,7 @@ export const en = {
     motionReduced: 'Always Reduce',
     startupSection: 'Startup, Tray & Notifications',
     launchAtLoginLabel: 'Start HoneyShield UI minimized to tray at Windows sign-in',
+    autoConnectLaunchLabel: 'Auto-connect Smart Connect on app launch / Windows sign-in (opt-in)',
     autoConnectLabel: 'Minimize to system tray when closing main window',
     notificationsLabel: 'Opt-in desktop alerts for connect, drop & unsecured Wi-Fi events',
     tunnelDefaultsTitle: 'Auto-Connect, DNS & Tunnel Defaults',
@@ -281,7 +282,7 @@ export const en = {
     openServersBtn: 'Edit Profile MTU / Keepalive',
     updatesTitle: 'Application Updates',
     updatesBody:
-      'HoneyShield VPN delivers updates exclusively through the Microsoft Store. The app contains no background self-updater, external downloaders, or silent binary fetches.',
+      'HoneyShield VPN v1.0.0 contains no background self-updater, external downloaders, or silent binary fetches. Upgrade manually by running a newer release installer.',
     dataClearTitle: 'Local Data & Cleanup Controls',
     dataClearDesc:
       'All preferences, statistics, logs, and encrypted configs live strictly on this PC. You can clear each category cleanly at any time.',
@@ -387,7 +388,7 @@ export const en = {
     tamperCheckBtn: 'Verify Stored Config Integrity',
     aboutVersionTitle: 'Application & Distribution',
     aboutVersionBody:
-      'HoneyShield VPN v0.1.0 (Open-source Windows WireGuardNT client, MIT License). Updates are delivered exclusively through Microsoft Store packages — never via silent external downloads.',
+      'HoneyShield VPN v1.0.0 (Open-source Windows WireGuardNT client, MIT License). Personal-use offline installer build; zero silent self-updaters or background downloaders.',
     aboutTrademarkTitle: 'WireGuard® & Third-Party Licenses',
     aboutTrademarkBody:
       '"WireGuard" and the "WireGuard" logo are registered trademarks of Jason A. Donenfeld (wireguard.com). HoneyShield VPN is an independent open-source project and is not affiliated with or endorsed by WireGuard LLC. Prebuilt wireguard.dll is used unmodified under WireGuard LLC’s Prebuilt Binaries License.',
@@ -403,7 +404,7 @@ export const en = {
     step1GuideBtn: 'Read Self-Host Guide',
     step2Title: 'Review privacy defaults & emergency safeguards',
     step2Body:
-      'Private keys stay encrypted per-user with Windows DPAPI. If you enable the Internet Kill Switch and ever lose connectivity, Emergency Restore Internet removes every firewall rule cleanly in one click. All app updates come strictly through Microsoft Store.',
+      'Private keys stay encrypted per-user with Windows DPAPI. If you enable the Internet Kill Switch and ever lose connectivity, Emergency Restore Internet removes every firewall rule cleanly in one click.',
     step2NextBtn: 'Next Step',
     step2FinishBtn: 'Get Started',
     dismissBtn: 'Skip Guide',

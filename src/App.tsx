@@ -164,6 +164,11 @@ export function App() {
     notifyNetworkChanges: false,
   });
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
+  const [autoConnectLaunch, setAutoConnectLaunch] = useState<boolean>(() => {
+    const saved =
+      typeof window !== 'undefined' ? localStorage.getItem('hs_auto_connect_launch') : null;
+    return saved === 'true';
+  });
   const [minimizeToTray, setMinimizeToTrayState] = useState<boolean>(() => {
     const saved =
       typeof window !== 'undefined' ? localStorage.getItem('hs_minimize_tray') : null;
@@ -186,6 +191,7 @@ export function App() {
   const lastStateRef = useRef<string | undefined>(undefined);
   const lastWifiKeyRef = useRef<string | null>(null);
   const autoConnectedSsidRef = useRef<string | null>(null);
+  const didLaunchAutoConnectRef = useRef<boolean>(false);
   const desktopNotificationsRef = useRef<boolean>(desktopNotifications);
   desktopNotificationsRef.current = desktopNotifications;
   const notifyNetworkChangesRef = useRef<boolean>(wifiPolicy.notifyNetworkChanges);
@@ -443,6 +449,11 @@ export function App() {
     setLaunchAtLogin(saved);
   };
 
+  const handleToggleAutoConnectLaunch = (next: boolean) => {
+    localStorage.setItem('hs_auto_connect_launch', String(next));
+    setAutoConnectLaunch(next);
+  };
+
   const handleToggleMinimizeToTray = (next: boolean) => {
     localStorage.setItem('hs_minimize_tray', String(next));
     setMinimizeToTrayState(next);
@@ -624,6 +635,18 @@ export function App() {
   useEffect(() => {
     const curState = probe?.status?.state;
     if (
+      autoConnectLaunch &&
+      !didLaunchAutoConnectRef.current &&
+      curState === 'disconnected' &&
+      probe?.serviceReachable &&
+      profiles.length > 0 &&
+      !actionBusy
+    ) {
+      didLaunchAutoConnectRef.current = true;
+      void handleSmartConnect();
+      return;
+    }
+    if (
       wifiStatus?.shouldAutoConnect &&
       wifiStatus.ssid &&
       curState === 'disconnected' &&
@@ -635,7 +658,15 @@ export function App() {
       autoConnectedSsidRef.current = wifiStatus.ssid;
       void handleSmartConnect();
     }
-  }, [wifiStatus, probe?.status?.state, probe?.serviceReachable, profiles.length, actionBusy, handleSmartConnect]);
+  }, [
+    autoConnectLaunch,
+    wifiStatus,
+    probe?.status?.state,
+    probe?.serviceReachable,
+    profiles.length,
+    actionBusy,
+    handleSmartConnect,
+  ]);
 
   // Keyboard shortcuts: Ctrl+1..9, Ctrl+Q, Ctrl+K, Ctrl+R, Ctrl+Shift+E.
   useEffect(() => {
@@ -905,6 +936,8 @@ export function App() {
                 onChangeMotion={setMotion}
                 launchAtLogin={launchAtLogin}
                 onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                autoConnectLaunch={autoConnectLaunch}
+                onToggleAutoConnectLaunch={handleToggleAutoConnectLaunch}
                 minimizeToTray={minimizeToTray}
                 onToggleMinimizeToTray={handleToggleMinimizeToTray}
                 desktopNotifications={desktopNotifications}

@@ -30,11 +30,12 @@ export function formatEngineError(code: EngineErrorCode, fallbackDetail: string)
   if (code === 'none') return fallbackDetail;
   const enMap: Record<Exclude<EngineErrorCode, 'none'>, string> = {
     invalid_config: 'The selected configuration is invalid or failed integrity verification.',
-    endpoint_dns_failed: 'Could not resolve the VPN server hostname.',
+    endpoint_dns_failed:
+      'Could not reach or resolve the VPN server (DNS blocked, hostname invalid, or no active internet connection).',
     adapter_create_failed: 'Failed creating or configuring the WireGuardNT adapter.',
     handshake_timeout:
-      'Server did not complete the WireGuard handshake within 15 seconds (server unreachable or UDP port blocked).',
-    network_config_failed: 'Failed applying tunnel IP address, route, DNS, or WFP rules.',
+      'Server did not complete the WireGuard handshake within 15 seconds (server offline, wrong key, or UDP port blocked).',
+    network_config_failed: 'Failed applying tunnel IP address, route, DNS, or WFP firewall rules.',
     wire_guard_dll_missing: 'Official wireguard.dll was not found beside HoneyShieldService.',
     access_denied: 'Administrator / LocalSystem permission was denied.',
     internal_error: 'Internal service error occurred.',

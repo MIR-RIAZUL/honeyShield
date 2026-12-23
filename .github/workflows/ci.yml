@@ -47,3 +47,21 @@ jobs:
 
       - name: Run Rust workspace unit tests
         run: cargo test --workspace
+
+      - name: Ensure NSIS is available for installer packaging
+        shell: powershell
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y
+          }
+
+      - name: Build HoneyShield VPN Personal Installer (.exe)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
+
+      - name: Upload Personal-Use Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HoneyShieldVPN-1.0.0-x64-Setup
+          path: target/installer/HoneyShieldVPN-*-x64-Setup.exe
+          if-no-files-found: error

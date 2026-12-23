@@ -199,11 +199,11 @@ export function TrustScreen({ probe, initialTab = 'privacy' }: TrustScreenProps)
             <p className="muted-text">{t.trust.aboutVersionBody}</p>
             <dl className="kv-list" style={{ marginTop: '12px' }}>
               <dt>Version</dt>
-              <dd className="mono">{probe?.appVersion ?? '0.1.0'}</dd>
+              <dd className="mono">{probe?.appVersion ?? '1.0.0'}</dd>
               <dt>License</dt>
               <dd>MIT License (Open Source)</dd>
-              <dt>Update Channel</dt>
-              <dd>Microsoft Store Only</dd>
+              <dt>Distribution</dt>
+              <dd>Personal Offline Installer (Zero Auto-Updaters)</dd>
             </dl>
           </article>
 

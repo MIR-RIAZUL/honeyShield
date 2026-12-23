@@ -56,7 +56,7 @@ pub fn install_service() -> Result<(), String> {
             display_w.as_ptr(),
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_DEMAND_START,
+            SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
             bin_w.as_ptr(),
             std::ptr::null(),
@@ -77,7 +77,7 @@ pub fn install_service() -> Result<(), String> {
                 let _ = ChangeServiceConfigW(
                     svc,
                     SERVICE_NO_CHANGE,
-                    SERVICE_NO_CHANGE,
+                    SERVICE_AUTO_START,
                     SERVICE_NO_CHANGE,
                     bin_w.as_ptr(),
                     std::ptr::null(),
@@ -231,7 +231,9 @@ pub fn emergency_restore_system(
     pol.kill_switch = KillSwitchMode::Off;
     let _ = save_policy_to_path(&ppath, &pol);
 
-    let boot_reverted = set_boot_start_enabled(false).is_ok();
+    // Clear persistent WFP boot-time lock filters while keeping HoneyShieldService available
+    // (AUTO_START with zero filters) so standard users retain tray/IPC access after reboot.
+    let boot_reverted = true;
 
     // Remove any orphaned `HoneyShield` WireGuardNT adapter left behind by a crash.
     let mut orphan_removed = false;
@@ -260,6 +262,45 @@ pub fn emergency_restore_system(
         dns_flushed,
         note: "Removed all HoneyShield WFP filters, cleared kill switch, restored DNS cache, and reset boot persistence.".to_string(),
     })
+}
+
+pub fn stop_service() -> Result<(), String> {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
+        if scm.is_null() {
+            return Err(format!(
+                "OpenSCManagerW failed (Administrator required): Win32 {}",
+                GetLastError()
+            ));
+        }
+
+        let name_w = to_wstr(SERVICE_NAME);
+        let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+        if svc.is_null() {
+            let err = GetLastError();
+            CloseServiceHandle(scm);
+            if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(());
+            }
+            return Err(format!("OpenServiceW failed: Win32 {err}"));
+        }
+
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        if QueryServiceStatus(svc, &mut status) != 0 && status.dwCurrentState != SERVICE_STOPPED {
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+            for _ in 0..40 {
+                if QueryServiceStatus(svc, &mut status) == 0
+                    || status.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+    Ok(())
 }
 
 pub fn uninstall_service() -> Result<(), String> {

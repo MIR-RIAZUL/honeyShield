@@ -133,7 +133,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: en.trust.tabAbout }));
     expect(screen.getByText(en.trust.aboutTrademarkBody)).toBeInTheDocument();
-    expect(screen.getByText('Microsoft Store Only')).toBeInTheDocument();
+    expect(screen.getByText('Personal Offline Installer (Zero Auto-Updaters)')).toBeInTheDocument();
   });
 
   it('validates synthetic config and displays plain-language error on bad key in Paste tab', async () => {

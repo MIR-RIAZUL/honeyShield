@@ -43,7 +43,7 @@ mod win_pipe {
             if !waited {
                 let err = GetLastError();
                 return Err(format!(
-                    "HoneyShieldService pipe unavailable (Win32 {err}). Service is not running."
+                    "HoneyShieldService is not running (Win32 {err}). Click 'Start Privileged Service (UAC)' on Dashboard or restart HoneyShield VPN Service."
                 ));
             }
 

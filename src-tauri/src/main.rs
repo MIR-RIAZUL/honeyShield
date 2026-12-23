@@ -1176,8 +1176,16 @@ fn main() {
     let _ = APP_START.set(Instant::now());
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
+    let seeded_profile_id = ProfileStore::default_user_store()
+        .ok()
+        .and_then(|store| store.list().ok())
+        .and_then(|mut list| {
+            list.sort_by_key(|p| std::cmp::Reverse(p.last_connected_unix.unwrap_or(0)));
+            list.into_iter().next().map(|p| p.id)
+        });
+
     let shared_tray = Arc::new(Mutex::new(TraySharedState {
-        last_profile_id: None,
+        last_profile_id: seeded_profile_id,
         last_state: None,
         minimize_to_tray: true,
     }));
@@ -1189,7 +1197,19 @@ fn main() {
         })
         .setup(move |app| {
             let handle = app.handle();
+            if win_helpers::get_launch_at_login() {
+                let _ = win_helpers::set_launch_at_login(true);
+            }
             init_system_tray(handle, Arc::clone(&shared_tray))?;
+            let app_c = handle.clone();
+            let shared_c = Arc::clone(&shared_tray);
+            std::thread::spawn(move || {
+                if let Ok(IpcResponse::Status(st)) =
+                    pipe_client::send_ipc_request(&IpcRequest::GetStatus)
+                {
+                    refresh_tray_visuals(&app_c, Some(&st), &shared_c);
+                }
+            });
             if start_minimized {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();

@@ -221,13 +221,20 @@ fn build_tray_menu(
     let item_restore =
         MenuItemBuilder::with_id("tray_emergency_restore", "Emergency Restore Internet")
             .build(app)?;
+    let item_start_svc =
+        MenuItemBuilder::with_id("tray_start_service", "Start Service (UAC Elevation)")
+            .build(app)?;
     let item_show = MenuItemBuilder::with_id("tray_show", "Open HoneyShield").build(app)?;
     let item_quit = MenuItemBuilder::with_id("tray_quit", "Quit HoneyShield UI").build(app)?;
 
-    MenuBuilder::new(app)
+    let mut builder = MenuBuilder::new(app)
         .item(&item_status)
         .item(&item_speed)
-        .separator()
+        .separator();
+    if st.is_none() {
+        builder = builder.item(&item_start_svc).separator();
+    }
+    builder
         .item(&item_quick)
         .item(&item_conn)
         .item(&item_disc)
@@ -328,6 +335,17 @@ pub fn init_system_tray(app: &AppHandle, shared: Arc<Mutex<TraySharedState>>) ->
             match id.as_str() {
                 "tray_show" => show_main_window(app),
                 "tray_quit" => app.exit(0),
+                "tray_start_service" => {
+                    std::thread::spawn(move || {
+                        let _ = win_helpers::elevate_ensure_service_running();
+                        let _ = app_c.emit("tray-refresh-needed", ());
+                        if let Ok(IpcResponse::Status(st)) =
+                            pipe_client::send_ipc_request(&IpcRequest::GetStatus)
+                        {
+                            refresh_tray_visuals(&app_c, Some(&st), &shared_c);
+                        }
+                    });
+                }
                 "tray_quick_connect" => {
                     std::thread::spawn(move || {
                         let _ = smart_connect_blocking();

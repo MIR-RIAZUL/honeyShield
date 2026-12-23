@@ -211,12 +211,13 @@ export function DashboardScreen({
             <span>{probing ? t.common.checking : t.common.refresh}</span>
           </button>
 
-          {isTauriRuntime() && (st?.firewallArmed || st?.killSwitch !== 'off' || state === 'error') && (
-            <button type="button" className="btn btn-danger" onClick={onEmergencyRestore}>
-              <LifeBuoy size={15} aria-hidden="true" />
-              <span>{t.dashboard.emergencyBtn}</span>
-            </button>
-          )}
+          {isTauriRuntime() &&
+            (!reachable || st?.firewallArmed || st?.killSwitch !== 'off' || state === 'error') && (
+              <button type="button" className="btn btn-danger" onClick={onEmergencyRestore}>
+                <LifeBuoy size={15} aria-hidden="true" />
+                <span>{t.dashboard.emergencyBtn}</span>
+              </button>
+            )}
         </div>
 
         <div className="btn-row" aria-label="Active leak guards">

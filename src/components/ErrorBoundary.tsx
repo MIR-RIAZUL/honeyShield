@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { Copy, RotateCcw, ShieldAlert } from 'lucide-react';
+import { Copy, LifeBuoy, RotateCcw, ShieldAlert } from 'lucide-react';
+import { emergencyRestore, isTauriRuntime } from '../lib/tauriBridge';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -11,6 +12,8 @@ interface ErrorBoundaryState {
   stackPreview: string;
   consentReportVisible: boolean;
   copied: boolean;
+  restoring: boolean;
+  restoreNote: string | null;
 }
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
@@ -20,6 +23,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     stackPreview: '',
     consentReportVisible: false,
     copied: false,
+    restoring: false,
+    restoreNote: null,
   };
 
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
@@ -73,6 +78,20 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
   };
 
+  private handleEmergencyRestore = async () => {
+    this.setState({ restoring: true, restoreNote: null });
+    try {
+      const rep = await emergencyRestore();
+      this.setState({ restoreNote: rep.note });
+    } catch (err) {
+      this.setState({
+        restoreNote: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.setState({ restoring: false });
+    }
+  };
+
   render() {
     if (!this.state.hasError) {
       return this.props.children;
@@ -106,7 +125,25 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <button type="button" className="btn" onClick={this.handleResetPrefsAndReload}>
               <span>Reset Display Preferences &amp; Reload</span>
             </button>
+            {isTauriRuntime() && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={this.state.restoring}
+                onClick={() => void this.handleEmergencyRestore()}
+              >
+                <LifeBuoy size={14} aria-hidden="true" />
+                <span>
+                  {this.state.restoring ? 'Restoring…' : 'Emergency Restore Internet'}
+                </span>
+              </button>
+            )}
           </div>
+          {this.state.restoreNote && (
+            <p className="alert-ok" role="status" style={{ margin: 0 }}>
+              {this.state.restoreNote}
+            </p>
+          )}
           <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: '12px' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
               <input
