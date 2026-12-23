@@ -574,16 +574,40 @@ fn bring_up_tunnel(
     let mut verified_stats = None;
     let mut last_kick = Instant::now() - Duration::from_secs(5);
     while start.elapsed() < Duration::from_secs(15) {
-        if let Ok(SupervisorCmd::Disconnect | SupervisorCmd::Shutdown) = rx.try_recv() {
-            drop(wfp);
-            unsafe {
-                let _ = wg.set_adapter_down(adapter);
-                (wg.close_adapter)(adapter);
+        match rx.try_recv() {
+            Ok(SupervisorCmd::Disconnect) => {
+                drop(wfp);
+                unsafe {
+                    let _ = wg.set_adapter_down(adapter);
+                    (wg.close_adapter)(adapter);
+                }
+                return Err((
+                    EngineErrorCode::None,
+                    "Connection cancelled by user.".to_string(),
+                ));
             }
-            return Err((
-                EngineErrorCode::None,
-                "Connection cancelled by user.".to_string(),
-            ));
+            Ok(SupervisorCmd::Shutdown) => {
+                drop(wfp);
+                unsafe {
+                    let _ = wg.set_adapter_down(adapter);
+                    (wg.close_adapter)(adapter);
+                }
+                let _ = tx_self.send(SupervisorCmd::Shutdown);
+                return Err((EngineErrorCode::None, "Service shutting down.".to_string()));
+            }
+            Ok(SupervisorCmd::EmergencyRestore { ack }) => {
+                drop(wfp);
+                unsafe {
+                    let _ = wg.set_adapter_down(adapter);
+                    (wg.close_adapter)(adapter);
+                }
+                let _ = tx_self.send(SupervisorCmd::EmergencyRestore { ack });
+                return Err((
+                    EngineErrorCode::None,
+                    "Cancelled for Emergency Restore.".to_string(),
+                ));
+            }
+            _ => {}
         }
         maybe_kick_tunnel_dns(&dns_probe_target, &mut last_kick);
         if let Some((tx_b, rx_b, hs)) = read_peer_stats(&wg, adapter) {
@@ -593,7 +617,12 @@ fn bring_up_tunnel(
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(200));
+        let step_ms = if start.elapsed() < Duration::from_millis(1500) {
+            80
+        } else {
+            180
+        };
+        thread::sleep(Duration::from_millis(step_ms));
     }
 
     let Some((tx_b, rx_b, hs_raw)) = verified_stats else {
@@ -673,9 +702,16 @@ fn supervisor_loop(
     }
 
     let mut last_rebind_attempt = Instant::now() - Duration::from_secs(60);
+    let icmp_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
+        // Zero-busy-polling when idle: block indefinitely until an IPC command arrives.
+        let next_cmd = if active.is_some() {
+            rx.recv_timeout(Duration::from_secs(1))
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match next_cmd {
             Ok(SupervisorCmd::Shutdown) => {
                 active.take();
                 if current_policy.kill_switch != KillSwitchMode::StrictBoot {
@@ -874,8 +910,10 @@ fn supervisor_loop(
             Ok(SupervisorCmd::NetworkChanged | SupervisorCmd::PowerResumed) => {
                 net_event_flag.store(false, Ordering::SeqCst);
                 let mut action_after: Option<&'static str> = None;
+                let mut pending_er: Option<mpsc::Sender<Result<EmergencyRestoreReport, String>>> =
+                    None;
                 if let Some(ref mut tun) = active {
-                    if last_rebind_attempt.elapsed() < Duration::from_secs(3) {
+                    if last_rebind_attempt.elapsed() < Duration::from_millis(800) {
                         continue;
                     }
                     last_rebind_attempt = Instant::now();
@@ -902,6 +940,11 @@ fn supervisor_loop(
                                 action_after = Some("shutdown");
                                 break;
                             }
+                            Ok(SupervisorCmd::EmergencyRestore { ack }) => {
+                                pending_er = Some(ack);
+                                action_after = Some("emergency_restore");
+                                break;
+                            }
                             _ => {}
                         }
                         if let Ok(resolved) = resolve_peer_endpoints(&tun.config) {
@@ -918,7 +961,23 @@ fn supervisor_loop(
                             if ok {
                                 let wait_start = Instant::now();
                                 let mut last_kick = Instant::now() - Duration::from_secs(5);
-                                while wait_start.elapsed() < Duration::from_secs(8) {
+                                while wait_start.elapsed() < Duration::from_secs(6) {
+                                    match rx.try_recv() {
+                                        Ok(SupervisorCmd::Disconnect) => {
+                                            action_after = Some("disconnect");
+                                            break;
+                                        }
+                                        Ok(SupervisorCmd::Shutdown) => {
+                                            action_after = Some("shutdown");
+                                            break;
+                                        }
+                                        Ok(SupervisorCmd::EmergencyRestore { ack }) => {
+                                            pending_er = Some(ack);
+                                            action_after = Some("emergency_restore");
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
                                     maybe_kick_tunnel_dns(&tun.dns_probe_target, &mut last_kick);
                                     if let Some((tx_b, rx_b, hs)) =
                                         read_peer_stats(&tun.wg, tun.adapter)
@@ -931,11 +990,17 @@ fn supervisor_loop(
                                             break;
                                         }
                                     }
-                                    thread::sleep(Duration::from_millis(250));
+                                    let step = if wait_start.elapsed() < Duration::from_millis(1200)
+                                    {
+                                        100
+                                    } else {
+                                        250
+                                    };
+                                    thread::sleep(Duration::from_millis(step));
                                 }
                             }
                         }
-                        if rebound {
+                        if rebound || action_after.is_some() {
                             break;
                         }
                         if let Ok(mut g) = status.lock() {
@@ -945,7 +1010,23 @@ fn supervisor_loop(
                                 attempt_idx + 1
                             );
                         }
-                        thread::sleep(Duration::from_secs(*wait_s));
+                        // Interruptible backoff sleep so Disconnect / Emergency Restore stay instant.
+                        match rx.recv_timeout(Duration::from_secs(*wait_s)) {
+                            Ok(SupervisorCmd::Disconnect) => {
+                                action_after = Some("disconnect");
+                                break;
+                            }
+                            Ok(SupervisorCmd::Shutdown) => {
+                                action_after = Some("shutdown");
+                                break;
+                            }
+                            Ok(SupervisorCmd::EmergencyRestore { ack }) => {
+                                pending_er = Some(ack);
+                                action_after = Some("emergency_restore");
+                                break;
+                            }
+                            _ => {}
+                        }
                     }
 
                     if rebound {
@@ -962,6 +1043,12 @@ fn supervisor_loop(
                     }
                 }
                 match action_after {
+                    Some("emergency_restore") => {
+                        active.take();
+                        if let Some(ack) = pending_er {
+                            let _ = tx_self.send(SupervisorCmd::EmergencyRestore { ack });
+                        }
+                    }
                     Some("shutdown") => {
                         active.take();
                         if current_policy.kill_switch != KillSwitchMode::StrictBoot {
@@ -1019,12 +1106,26 @@ fn supervisor_loop(
                     tun.last_handshake_raw = hs;
                 }
 
-                // Periodic in-tunnel ICMP health check to configured tunnel DNS (never hits 3rd parties).
-                let mut probe_update = None;
-                if tun.last_probe_at.elapsed() >= Duration::from_secs(12) {
+                // Offload in-tunnel ICMP health check to a non-blocking background worker every 12s
+                // so the supervisor loop never blocks on ICMP timeouts while handling UI/IPC commands.
+                if tun.last_probe_at.elapsed() >= Duration::from_secs(12)
+                    && !icmp_in_flight.swap(true, Ordering::SeqCst)
+                {
                     tun.last_probe_at = Instant::now();
-                    if let Some(ref target) = tun.dns_probe_target {
-                        probe_update = Some(probe_icmp_host(target, 2, 1000));
+                    if let Some(target) = tun.dns_probe_target.clone() {
+                        let status_probe = Arc::clone(&status);
+                        let flight_flag = Arc::clone(&icmp_in_flight);
+                        thread::spawn(move || {
+                            let p = probe_icmp_host(&target, 2, 900);
+                            if let Ok(mut g) = status_probe.lock() {
+                                g.tunnel_ping_ms = p.avg_ms;
+                                g.tunnel_jitter_ms = p.jitter_ms;
+                                g.tunnel_loss_pct = Some(p.loss_pct);
+                            }
+                            flight_flag.store(false, Ordering::SeqCst);
+                        });
+                    } else {
+                        icmp_in_flight.store(false, Ordering::SeqCst);
                     }
                 }
 
@@ -1047,11 +1148,6 @@ fn supervisor_loop(
                     let luid_v = unsafe { tun.luid.Value };
                     g.adapter_luid = Some(format!("0x{luid_v:016X}"));
                     sync_protection_fields(&mut g, &current_policy, Some(tun));
-                    if let Some(p) = probe_update {
-                        g.tunnel_ping_ms = p.avg_ms;
-                        g.tunnel_jitter_ms = p.jitter_ms;
-                        g.tunnel_loss_pct = Some(p.loss_pct);
-                    }
                 }
 
                 if stale {

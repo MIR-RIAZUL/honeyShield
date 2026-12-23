@@ -29,6 +29,45 @@ pub fn redact_config_text(raw: &str) -> String {
         .join("\n")
 }
 
+/// Scrubs any non-private, non-well-known-resolver IPv4 literal tokens cleanly with `[redacted-ip]`.
+pub fn scrub_ipv4_literals(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let cand = &input[start..j];
+            if let Ok(v4) = cand.parse::<std::net::Ipv4Addr>() {
+                let oct = v4.octets();
+                let is_safe = v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || matches!(
+                        oct,
+                        [1, 1, 1, 1] | [1, 0, 0, 1] | [9, 9, 9, 9] | [8, 8, 8, 8] | [8, 8, 4, 4]
+                    );
+                if is_safe {
+                    out.push_str(cand);
+                } else {
+                    out.push_str("[redacted-ip]");
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Replaces any known sensitive values (public IP, exit IP, endpoints) cleanly with `[redacted]`.
 pub fn scrub_known_values(input: &str, secrets: &[&str]) -> String {
     let mut out = input.to_string();

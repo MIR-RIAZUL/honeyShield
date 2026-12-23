@@ -7,8 +7,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::{parse_config_strict, summarize_parsed_config, ConfigSummary};
+use crate::config::{
+    extract_config_location_hints, parse_config_strict, summarize_parsed_config, ConfigSummary,
+};
 use crate::dpapi::{protect_bytes, unprotect_bytes};
+
+fn default_protocol() -> String {
+    "wireguard_nt".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +29,30 @@ pub struct ProfileMetadata {
     pub last_jitter_ms: Option<f64>,
     pub last_loss_pct: Option<f64>,
     pub last_probed_unix: Option<u64>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    /// Only populated when a real server API supplies capacity/load telemetry — never faked.
+    #[serde(default)]
+    pub load_pct: Option<u8>,
+    #[serde(default)]
+    pub mtu_override: Option<u32>,
+    #[serde(default)]
+    pub keepalive_override: Option<u16>,
     pub summary: ConfigSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileMetadataPatch {
+    pub name: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub mtu_override: Option<u32>,
+    pub keepalive_override: Option<u16>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -114,6 +143,7 @@ impl ProfileStore {
         let spath = self.secret_path(&id)?;
         atomic_write(&spath, &cipher)?;
 
+        let (hint_country, hint_city) = extract_config_location_hints(raw_conf);
         let meta = ProfileMetadata {
             id,
             name: name.trim().to_string(),
@@ -125,6 +155,12 @@ impl ProfileStore {
             last_jitter_ms: None,
             last_loss_pct: None,
             last_probed_unix: None,
+            country: hint_country,
+            city: hint_city,
+            protocol: default_protocol(),
+            load_pct: None,
+            mtu_override: None,
+            keepalive_override: None,
             summary,
         };
 
@@ -155,6 +191,43 @@ impl ProfileStore {
             .first()
             .ok_or_else(|| "Profile has no peers".to_string())?;
         Ok((peer.endpoint_host.clone(), peer.endpoint_port))
+    }
+
+    pub fn update_metadata(
+        &self,
+        id: &str,
+        patch: ProfileMetadataPatch,
+    ) -> Result<ProfileMetadata, String> {
+        validate_profile_id(id).map_err(|e| e.to_string())?;
+        if let Some(ref name) = patch.name {
+            validate_profile_name(name).map_err(|e| e.to_string())?;
+        }
+        if let Some(mtu) = patch.mtu_override {
+            if !(1280..=1500).contains(&mtu) {
+                return Err("MTU override must be between 1280 and 1500.".to_string());
+            }
+        }
+        let clean_opt = |v: Option<String>| -> Option<String> {
+            v.map(|s| s.trim().chars().take(64).collect::<String>())
+                .filter(|s| !s.is_empty())
+        };
+
+        let mut index = self.read_index()?;
+        let item = index
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Profile not found".to_string())?;
+        if let Some(name) = patch.name {
+            item.name = name.trim().to_string();
+        }
+        item.country = clean_opt(patch.country);
+        item.city = clean_opt(patch.city);
+        item.mtu_override = patch.mtu_override;
+        item.keepalive_override = patch.keepalive_override;
+        let updated = item.clone();
+        self.write_index(&index)?;
+        Ok(updated)
     }
 
     pub fn rename(&self, id: &str, new_name: &str) -> Result<ProfileMetadata, String> {
@@ -280,6 +353,25 @@ mod tests {
 
         let renamed = store.rename(&meta.id, "US Node 1").expect("rename");
         assert_eq!(renamed.name, "US Node 1");
+        assert_eq!(renamed.load_pct, None);
+
+        let patched = store
+            .update_metadata(
+                &meta.id,
+                ProfileMetadataPatch {
+                    name: Some("US East".into()),
+                    country: Some("United States".into()),
+                    city: Some("New York".into()),
+                    mtu_override: Some(1380),
+                    keepalive_override: Some(15),
+                },
+            )
+            .expect("patch metadata");
+        assert_eq!(patched.country.as_deref(), Some("United States"));
+        assert_eq!(patched.city.as_deref(), Some("New York"));
+        assert_eq!(patched.mtu_override, Some(1380));
+        assert_eq!(patched.keepalive_override, Some(15));
+        assert_eq!(patched.load_pct, None);
 
         store.delete(&meta.id).expect("delete");
         assert!(store.list().expect("list").is_empty());

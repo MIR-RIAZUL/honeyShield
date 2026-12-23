@@ -2,16 +2,21 @@
 
 mod diagnostics;
 mod pipe_client;
+mod tray;
 mod win_helpers;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use diagnostics::{run_full_leak_diagnostics, run_hidden_curl, LeakDiagnosticsReport};
 use honeyshield_core::config::{GeneratedKeypair, ManualConfigInput};
 use honeyshield_core::{
-    build_config_text, generate_keypair_base64, parse_config_summary, probe_icmp_host,
-    rank_smart_connect, ConfigSummary, ConfigValidationError, ProfileMetadata, ProfileStore,
-    SmartConnectCandidate, SmartConnectScore,
+    apply_tunnel_overrides, build_config_text, export_usage_csv, generate_keypair_base64,
+    parse_config_summary, preset_bundle, probe_icmp_host, probe_path_mtu, probe_wifi_state,
+    rank_smart_connect, read_process_working_set_kb, ConfigSummary, ConfigValidationError,
+    MtuProbeResult, ProfileMetadata, ProfileMetadataPatch, ProfileStore, SecurityPresetId,
+    SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore, StabilityEventKind,
+    UsageStatsSnapshot, UsageStatsStore, WifiNetworkSnapshot, WifiPolicy, WifiPolicyStore,
 };
 use honeyshield_shared::{
     ConnectionState, DiagnosticsSnapshot, EmergencyRestoreReport, IpcErrorCode, IpcRequest,
@@ -19,6 +24,23 @@ use honeyshield_shared::{
     ServiceStatusSnapshot,
 };
 use serde::Serialize;
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tray::{init_system_tray, refresh_tray_visuals, TraySharedState};
+
+static APP_START: OnceLock<Instant> = OnceLock::new();
+static STARTUP_READY_MS: OnceLock<u64> = OnceLock::new();
+
+struct AppRuntimeState {
+    tray: Arc<Mutex<TraySharedState>>,
+    stability_tracker: Mutex<StabilityTracker>,
+}
+
+#[derive(Default)]
+struct StabilityTracker {
+    prev_state: Option<ConnectionState>,
+    prev_profile: Option<String>,
+    session_start_unix: Option<u64>,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +49,7 @@ struct UiServiceProbe {
     status: Option<ServiceStatusSnapshot>,
     diagnostics: Option<DiagnosticsSnapshot>,
     logs: Vec<ServiceLogEntry>,
+    usage_stats: UsageStatsSnapshot,
     error: Option<String>,
     os: String,
     arch: String,
@@ -48,6 +71,16 @@ struct PublicIpResult {
     checked_unix: u64,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimePerformanceMetrics {
+    startup_ms: Option<u64>,
+    ui_working_set_kb: Option<u64>,
+    service_working_set_kb: Option<u64>,
+    launch_at_login: bool,
+    tray_ready: bool,
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -55,60 +88,288 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-#[tauri::command]
-fn probe_service() -> UiServiceProbe {
-    let status = match pipe_client::send_ipc_request(&IpcRequest::GetStatus) {
-        Ok(IpcResponse::Status(s)) => Some(*s),
-        Ok(_) => None,
-        Err(err) => {
-            return UiServiceProbe {
-                service_reachable: false,
-                status: None,
-                diagnostics: None,
-                logs: Vec::new(),
-                error: Some(err),
-                os: std::env::consts::OS.to_string(),
-                arch: std::env::consts::ARCH.to_string(),
-                app_version: env!("CARGO_PKG_VERSION").to_string(),
-            };
-        }
-    };
+fn update_stability_and_stats(
+    tracker_mutex: &Mutex<StabilityTracker>,
+    st: &ServiceStatusSnapshot,
+) -> UsageStatsSnapshot {
+    let stats_store = UsageStatsStore::default_user_store().ok();
+    let now = now_unix();
 
-    // Update last_success_unix when service reports an active verified handshake.
-    if let Some(ref st) = status {
-        if st.state == ConnectionState::Connected {
-            if let Some(ref pid) = st.active_profile_id {
-                if let Ok(store) = ProfileStore::default_user_store() {
-                    let _ = store.record_connection_result(pid, true);
+    if let Ok(mut tr) = tracker_mutex.lock() {
+        let profile_name = st
+            .active_profile_name
+            .clone()
+            .or_else(|| tr.prev_profile.clone())
+            .unwrap_or_else(|| "Tunnel".to_string());
+        let prev = tr.prev_state;
+
+        if prev != Some(st.state) {
+            if let Some(ref store) = stats_store {
+                let dur = tr.session_start_unix.map(|start| now.saturating_sub(start));
+                match (prev, st.state) {
+                    (Some(ConnectionState::Reconnecting), ConnectionState::Connected) => {
+                        let _ = store.record_stability_event(
+                            StabilityEventKind::Reconnected,
+                            &profile_name,
+                            "Tunnel handshake re-established automatically.",
+                            None,
+                        );
+                    }
+                    (_, ConnectionState::Connected) => {
+                        tr.session_start_unix = st.connected_since_unix.or(Some(now));
+                        tr.prev_profile = Some(profile_name.clone());
+                        let _ = store.record_stability_event(
+                            StabilityEventKind::Connected,
+                            &profile_name,
+                            "Handshake verified via WireGuardNT.",
+                            None,
+                        );
+                    }
+                    (Some(ConnectionState::Connected), ConnectionState::Reconnecting) => {
+                        let _ = store.record_stability_event(
+                            StabilityEventKind::Reconnecting,
+                            &profile_name,
+                            if st.phase_note.is_empty() {
+                                "Network change or keepalive timeout; rebinding endpoint."
+                            } else {
+                                &st.phase_note
+                            },
+                            None,
+                        );
+                    }
+                    (
+                        Some(ConnectionState::Connected | ConnectionState::Reconnecting),
+                        ConnectionState::Disconnected,
+                    ) => {
+                        let _ = store.record_stability_event(
+                            StabilityEventKind::Disconnected,
+                            &profile_name,
+                            if st.note.is_empty() {
+                                "Disconnected cleanly."
+                            } else {
+                                &st.note
+                            },
+                            dur,
+                        );
+                        tr.session_start_unix = None;
+                    }
+                    (_, ConnectionState::Error) => {
+                        let kind = if prev == Some(ConnectionState::Connected) {
+                            StabilityEventKind::Dropped
+                        } else {
+                            StabilityEventKind::Error
+                        };
+                        let _ = store.record_stability_event(
+                            kind,
+                            &profile_name,
+                            if st.note.is_empty() {
+                                "Tunnel error."
+                            } else {
+                                &st.note
+                            },
+                            dur,
+                        );
+                        tr.session_start_unix = None;
+                    }
+                    _ => {}
                 }
+            }
+            tr.prev_state = Some(st.state);
+        }
+    }
+
+    if let Some(ref store) = stats_store {
+        if st.state == ConnectionState::Connected {
+            let sess_key = format!(
+                "{}:{}",
+                st.active_profile_id.as_deref().unwrap_or("none"),
+                st.connected_since_unix.unwrap_or(0)
+            );
+            if let Ok(updated) = store.record_active_sample(
+                &sess_key,
+                st.rx_bytes,
+                st.tx_bytes,
+                st.tunnel_ping_ms,
+                st.tunnel_jitter_ms,
+                st.tunnel_loss_pct,
+            ) {
+                return updated;
+            }
+        }
+        return store.load();
+    }
+
+    UsageStatsSnapshot::default()
+}
+
+pub(crate) fn connect_profile_blocking(id: String) -> Result<String, String> {
+    let store = ProfileStore::default_user_store()?;
+    let meta = store.get_meta(&id)?;
+    let decrypted = store.load_decrypted_config(&id)?;
+    let effective = apply_tunnel_overrides(&decrypted, meta.mtu_override, meta.keepalive_override)
+        .map_err(|e| e.to_string())?;
+    drop(decrypted);
+
+    let req = IpcRequest::Connect {
+        profile_id: meta.id.clone(),
+        profile_name: meta.name.clone(),
+        config_text: SensitiveString::new((*effective).clone()),
+    };
+    drop(effective);
+
+    match pipe_client::send_ipc_request(&req)? {
+        IpcResponse::Ack { message } => {
+            let _ = store.record_connection_result(&id, false);
+            Ok(message)
+        }
+        IpcResponse::Error {
+            code: IpcErrorCode::UnauthorizedClient,
+            message,
+        } => Err(format!("Permission denied: {message}")),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+    }
+}
+
+pub(crate) fn smart_connect_blocking() -> Result<SmartConnectOutcome, String> {
+    let store = ProfileStore::default_user_store()?;
+    let mut profiles = store.list()?;
+    if profiles.is_empty() {
+        return Err("No saved VPN profiles to connect.".to_string());
+    }
+
+    for p in &mut profiles {
+        if let Ok((host, _)) = store.extract_primary_endpoint(&p.id) {
+            let res = probe_icmp_host(&host, 3, 750);
+            if let Ok(updated) = store.record_probe(&p.id, res.avg_ms, res.jitter_ms, res.loss_pct)
+            {
+                *p = updated;
             }
         }
     }
 
-    let diagnostics = match pipe_client::send_ipc_request(&IpcRequest::Diagnostics) {
-        Ok(IpcResponse::Diagnostics(d)) => Some(d),
-        _ => None,
-    };
-    let logs = match pipe_client::send_ipc_request(&IpcRequest::GetLogs) {
-        Ok(IpcResponse::Logs(l)) => l,
-        _ => Vec::new(),
-    };
+    let candidates: Vec<SmartConnectCandidate> = profiles
+        .iter()
+        .map(|p| SmartConnectCandidate {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            ping_ms: p.last_ping_ms,
+            jitter_ms: p.last_jitter_ms,
+            loss_pct: p.last_loss_pct,
+            last_success_unix: p.last_success_unix,
+            favorite: p.favorite,
+        })
+        .collect();
 
-    UiServiceProbe {
+    let ranked = rank_smart_connect(&candidates, now_unix());
+    let chosen = ranked
+        .first()
+        .cloned()
+        .ok_or_else(|| "No Smart Connect candidates available.".to_string())?;
+
+    connect_profile_blocking(chosen.id.clone())?;
+    Ok(SmartConnectOutcome {
+        chosen,
+        ranked,
+        profiles,
+    })
+}
+
+#[tauri::command]
+async fn probe_service(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    include_diagnostics: Option<bool>,
+    include_logs: Option<bool>,
+) -> Result<UiServiceProbe, String> {
+    let want_diag = include_diagnostics.unwrap_or(false);
+    let want_logs = include_logs.unwrap_or(false);
+    let tray_state = Arc::clone(&state.tray);
+
+    let (status, diagnostics, logs, err_opt) = tauri::async_runtime::spawn_blocking(move || {
+        let status = match pipe_client::send_ipc_request(&IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status(s)) => Some(*s),
+            Ok(_) => None,
+            Err(err) => return (None, None, Vec::new(), Some(err)),
+        };
+
+        if let Some(ref st) = status {
+            if st.state == ConnectionState::Connected {
+                if let Some(ref pid) = st.active_profile_id {
+                    if let Ok(store) = ProfileStore::default_user_store() {
+                        let _ = store.record_connection_result(pid, true);
+                    }
+                }
+            }
+        }
+
+        let diagnostics = if want_diag {
+            match pipe_client::send_ipc_request(&IpcRequest::Diagnostics) {
+                Ok(IpcResponse::Diagnostics(d)) => Some(d),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let logs = if want_logs {
+            match pipe_client::send_ipc_request(&IpcRequest::GetLogs) {
+                Ok(IpcResponse::Logs(l)) => l,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        (status, diagnostics, logs, None)
+    })
+    .await
+    .map_err(|e| format!("Probe task failed: {e}"))?;
+
+    if let Some(err) = err_opt {
+        refresh_tray_visuals(&app, None, &tray_state);
+        let usage_stats = UsageStatsStore::default_user_store()
+            .map(|s| s.load())
+            .unwrap_or_default();
+        return Ok(UiServiceProbe {
+            service_reachable: false,
+            status: None,
+            diagnostics: None,
+            logs: Vec::new(),
+            usage_stats,
+            error: Some(err),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+        });
+    }
+
+    let usage_stats = match status {
+        Some(ref st) => update_stability_and_stats(&state.stability_tracker, st),
+        None => UsageStatsStore::default_user_store()
+            .map(|s| s.load())
+            .unwrap_or_default(),
+    };
+    refresh_tray_visuals(&app, status.as_ref(), &tray_state);
+
+    Ok(UiServiceProbe {
         service_reachable: true,
         status,
         diagnostics,
         logs,
+        usage_stats,
         error: None,
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-    }
+    })
 }
 
 #[tauri::command]
-fn ensure_service_running() -> Result<(), String> {
-    win_helpers::elevate_ensure_service_running()
+async fn ensure_service_running() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(win_helpers::elevate_ensure_service_running)
+        .await
+        .map_err(|e| format!("Service launch failed: {e}"))?
 }
 
 #[tauri::command]
@@ -122,37 +383,69 @@ fn generate_wireguard_keypair() -> Result<GeneratedKeypair, String> {
 }
 
 #[tauri::command]
-fn list_profiles() -> Result<Vec<ProfileMetadata>, String> {
-    ProfileStore::default_user_store()?.list()
+async fn list_profiles() -> Result<Vec<ProfileMetadata>, String> {
+    tauri::async_runtime::spawn_blocking(|| ProfileStore::default_user_store()?.list())
+        .await
+        .map_err(|e| format!("List profiles task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_profile(name: String, raw_config: String) -> Result<ProfileMetadata, String> {
-    ProfileStore::default_user_store()?.import_profile(&name, &raw_config)
+async fn import_profile(name: String, raw_config: String) -> Result<ProfileMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ProfileStore::default_user_store()?.import_profile(&name, &raw_config)
+    })
+    .await
+    .map_err(|e| format!("Import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn import_manual_profile(
+async fn import_manual_profile(
     name: String,
     input: ManualConfigInput,
 ) -> Result<ProfileMetadata, String> {
-    let conf = build_config_text(&input).map_err(|e| e.to_string())?;
-    ProfileStore::default_user_store()?.import_profile(&name, &conf)
+    tauri::async_runtime::spawn_blocking(move || {
+        let conf = build_config_text(&input).map_err(|e| e.to_string())?;
+        ProfileStore::default_user_store()?.import_profile(&name, &conf)
+    })
+    .await
+    .map_err(|e| format!("Manual import task failed: {e}"))?
 }
 
 #[tauri::command]
-fn rename_profile(id: String, new_name: String) -> Result<ProfileMetadata, String> {
-    ProfileStore::default_user_store()?.rename(&id, &new_name)
+async fn rename_profile(id: String, new_name: String) -> Result<ProfileMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ProfileStore::default_user_store()?.rename(&id, &new_name)
+    })
+    .await
+    .map_err(|e| format!("Rename task failed: {e}"))?
 }
 
 #[tauri::command]
-fn set_profile_favorite(id: String, favorite: bool) -> Result<ProfileMetadata, String> {
-    ProfileStore::default_user_store()?.set_favorite(&id, favorite)
+async fn update_profile_metadata(
+    id: String,
+    patch: ProfileMetadataPatch,
+) -> Result<ProfileMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ProfileStore::default_user_store()?.update_metadata(&id, patch)
+    })
+    .await
+    .map_err(|e| format!("Update metadata task failed: {e}"))?
 }
 
 #[tauri::command]
-fn delete_profile(id: String) -> Result<(), String> {
-    ProfileStore::default_user_store()?.delete(&id)
+async fn set_profile_favorite(id: String, favorite: bool) -> Result<ProfileMetadata, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ProfileStore::default_user_store()?.set_favorite(&id, favorite)
+    })
+    .await
+    .map_err(|e| format!("Favorite update failed: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_profile(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ProfileStore::default_user_store()?.delete(&id))
+        .await
+        .map_err(|e| format!("Delete task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -184,88 +477,55 @@ async fn probe_profile(id: String) -> Result<ProfileMetadata, String> {
 }
 
 #[tauri::command]
-fn connect_profile(id: String) -> Result<String, String> {
-    let store = ProfileStore::default_user_store()?;
-    let meta = store.get_meta(&id)?;
-    let decrypted = store.load_decrypted_config(&id)?;
-    let req = IpcRequest::Connect {
-        profile_id: meta.id.clone(),
-        profile_name: meta.name.clone(),
-        config_text: SensitiveString::new((*decrypted).clone()),
-    };
-    drop(decrypted);
-
-    match pipe_client::send_ipc_request(&req)? {
-        IpcResponse::Ack { message } => {
-            let _ = store.record_connection_result(&id, false);
-            Ok(message)
-        }
-        IpcResponse::Error {
-            code: IpcErrorCode::UnauthorizedClient,
-            message,
-        } => Err(format!("Permission denied: {message}")),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
-    }
-}
-
-#[tauri::command]
-fn disconnect_tunnel() -> Result<String, String> {
-    match pipe_client::send_ipc_request(&IpcRequest::Disconnect)? {
-        IpcResponse::Ack { message } => Ok(message),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
-    }
-}
-
-#[tauri::command]
-async fn smart_connect() -> Result<SmartConnectOutcome, String> {
+async fn auto_probe_mtu(profile_id: Option<String>) -> Result<MtuProbeResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let store = ProfileStore::default_user_store()?;
-        let mut profiles = store.list()?;
-        if profiles.is_empty() {
-            return Err("No saved VPN profiles to connect.".to_string());
-        }
-
-        for p in &mut profiles {
-            if let Ok((host, _)) = store.extract_primary_endpoint(&p.id) {
-                let res = probe_icmp_host(&host, 3, 750);
-                if let Ok(updated) =
-                    store.record_probe(&p.id, res.avg_ms, res.jitter_ms, res.loss_pct)
-                {
-                    *p = updated;
-                }
-            }
-        }
-
-        let candidates: Vec<SmartConnectCandidate> = profiles
-            .iter()
-            .map(|p| SmartConnectCandidate {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                ping_ms: p.last_ping_ms,
-                jitter_ms: p.last_jitter_ms,
-                loss_pct: p.last_loss_pct,
-                last_success_unix: p.last_success_unix,
-                favorite: p.favorite,
-            })
-            .collect();
-
-        let ranked = rank_smart_connect(&candidates, now_unix());
-        let chosen = ranked
-            .first()
-            .cloned()
-            .ok_or_else(|| "No Smart Connect candidates available.".to_string())?;
-
-        connect_profile(chosen.id.clone())?;
-        Ok(SmartConnectOutcome {
-            chosen,
-            ranked,
-            profiles,
-        })
+        let host = if let Some(pid) = profile_id {
+            let store = ProfileStore::default_user_store()?;
+            store
+                .extract_primary_endpoint(&pid)
+                .map(|(h, _)| h)
+                .unwrap_or_else(|_| "1.1.1.1".to_string())
+        } else {
+            "1.1.1.1".to_string()
+        };
+        Ok(probe_path_mtu(&host, 850))
     })
     .await
-    .map_err(|e| format!("Smart Connect task failed: {e}"))?
+    .map_err(|e| format!("MTU probe task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn connect_profile(id: String, state: State<'_, AppRuntimeState>) -> Result<String, String> {
+    if let Ok(mut g) = state.tray.lock() {
+        g.last_profile_id = Some(id.clone());
+    }
+    tauri::async_runtime::spawn_blocking(move || connect_profile_blocking(id))
+        .await
+        .map_err(|e| format!("Connect task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn disconnect_tunnel() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match pipe_client::send_ipc_request(&IpcRequest::Disconnect)? {
+            IpcResponse::Ack { message } => Ok(message),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Disconnect task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn smart_connect(state: State<'_, AppRuntimeState>) -> Result<SmartConnectOutcome, String> {
+    let outcome = tauri::async_runtime::spawn_blocking(smart_connect_blocking)
+        .await
+        .map_err(|e| format!("Smart Connect task failed: {e}"))??;
+    if let Ok(mut g) = state.tray.lock() {
+        g.last_profile_id = Some(outcome.chosen.id.clone());
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -283,21 +543,57 @@ async fn check_public_ip() -> Result<PublicIpResult, String> {
 }
 
 #[tauri::command]
-fn get_protection_policy() -> Result<ProtectionPolicy, String> {
-    match pipe_client::send_ipc_request(&IpcRequest::GetProtectionPolicy)? {
-        IpcResponse::ProtectionPolicy(p) => Ok(p),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
-    }
+async fn get_protection_policy() -> Result<ProtectionPolicy, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        match pipe_client::send_ipc_request(&IpcRequest::GetProtectionPolicy)? {
+            IpcResponse::ProtectionPolicy(p) => Ok(p),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Policy fetch task failed: {e}"))?
 }
 
 #[tauri::command]
-fn set_protection_policy(policy: ProtectionPolicy) -> Result<ProtectionPolicy, String> {
-    match pipe_client::send_ipc_request(&IpcRequest::SetProtectionPolicy { policy })? {
-        IpcResponse::ProtectionPolicy(p) => Ok(p),
-        IpcResponse::Error { message, .. } => Err(message),
-        _ => Err("Unexpected response from HoneyShieldService.".to_string()),
-    }
+async fn set_protection_policy(policy: ProtectionPolicy) -> Result<ProtectionPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match pipe_client::send_ipc_request(&IpcRequest::SetProtectionPolicy { policy })? {
+            IpcResponse::ProtectionPolicy(p) => Ok(p),
+            IpcResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected response from HoneyShieldService.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Policy apply task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_security_preset(preset: SecurityPresetId) -> Result<SecurityProfileBundle, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bundle = preset_bundle(preset);
+        let applied_policy =
+            match pipe_client::send_ipc_request(&IpcRequest::SetProtectionPolicy {
+                policy: bundle.policy.clone(),
+            })? {
+                IpcResponse::ProtectionPolicy(p) => p,
+                IpcResponse::Error { message, .. } => return Err(message),
+                _ => return Err("Unexpected response from HoneyShieldService.".to_string()),
+            };
+        let wifi_store = WifiPolicyStore::default_user_store()?;
+        let mut wifi_pol = wifi_store.load();
+        wifi_pol.auto_connect_unknown = bundle.auto_connect_unknown_wifi;
+        wifi_pol.auto_connect_unsecured = bundle.auto_connect_unsecured_wifi;
+        let saved_wifi = wifi_store.save(&wifi_pol)?;
+        Ok(SecurityProfileBundle {
+            id: bundle.id,
+            policy: applied_policy,
+            auto_connect_unknown_wifi: saved_wifi.auto_connect_unknown,
+            auto_connect_unsecured_wifi: saved_wifi.auto_connect_unsecured,
+        })
+    })
+    .await
+    .map_err(|e| format!("Security preset task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -308,7 +604,6 @@ async fn emergency_restore() -> Result<EmergencyRestoreReport, String> {
         {
             return Ok(rep);
         }
-        // Fallback when HoneyShieldService is stopped/offline: run UAC-elevated cleanup binary.
         win_helpers::elevate_service_command("emergency-restore")?;
         Ok(EmergencyRestoreReport {
             filters_removed: 0,
@@ -345,8 +640,167 @@ fn export_redacted_diagnostics(redacted_json: String) -> Result<String, String> 
     Ok(dest.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+async fn get_usage_stats() -> Result<UsageStatsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(UsageStatsStore::default_user_store()?.load()))
+        .await
+        .map_err(|e| format!("Usage stats load failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_usage_stats() -> Result<UsageStatsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| UsageStatsStore::default_user_store()?.clear())
+        .await
+        .map_err(|e| format!("Usage stats reset failed: {e}"))?
+}
+
+#[tauri::command]
+fn export_usage_csv_file(session_rx: u64, session_tx: u64) -> Result<String, String> {
+    let stats = UsageStatsStore::default_user_store()?.load();
+    let csv = export_usage_csv(&stats, session_rx, session_tx);
+    let Some(dest) =
+        win_helpers::pick_save_file_path("honeyshield-statistics-redacted", "csv", "CSV Report")
+    else {
+        return Err("Export cancelled.".to_string());
+    };
+    std::fs::write(&dest, csv.as_bytes()).map_err(|e| format!("Failed writing CSV export: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn get_wifi_status() -> Result<WifiNetworkSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let pol = WifiPolicyStore::default_user_store()
+            .map(|s| s.load())
+            .unwrap_or_default();
+        Ok(probe_wifi_state(&pol))
+    })
+    .await
+    .map_err(|e| format!("Wi-Fi probe task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_wifi_policy() -> Result<WifiPolicy, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(WifiPolicyStore::default_user_store()?.load()))
+        .await
+        .map_err(|e| format!("Wi-Fi policy load failed: {e}"))?
+}
+
+#[tauri::command]
+async fn set_wifi_policy(policy: WifiPolicy) -> Result<WifiPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        WifiPolicyStore::default_user_store()?.save(&policy)
+    })
+    .await
+    .map_err(|e| format!("Wi-Fi policy save failed: {e}"))?
+}
+
+#[tauri::command]
+async fn trust_wifi_ssid(ssid: String) -> Result<WifiPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        WifiPolicyStore::default_user_store()?.add_trusted_ssid(&ssid)
+    })
+    .await
+    .map_err(|e| format!("Trust Wi-Fi failed: {e}"))?
+}
+
+#[tauri::command]
+async fn remove_trusted_ssid(ssid: String) -> Result<WifiPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        WifiPolicyStore::default_user_store()?.remove_trusted_ssid(&ssid)
+    })
+    .await
+    .map_err(|e| format!("Remove Wi-Fi failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_startup_enabled() -> bool {
+    win_helpers::get_launch_at_login()
+}
+
+#[tauri::command]
+fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
+    win_helpers::set_launch_at_login(enabled)
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(enabled: bool, state: State<'_, AppRuntimeState>) {
+    if let Ok(mut g) = state.tray.lock() {
+        g.minimize_to_tray = enabled;
+    }
+}
+
+#[tauri::command]
+fn set_selected_profile_for_tray(id: String, state: State<'_, AppRuntimeState>) {
+    if let Ok(mut g) = state.tray.lock() {
+        g.last_profile_id = if id.trim().is_empty() { None } else { Some(id) };
+    }
+}
+
+#[tauri::command]
+fn mark_ui_ready() -> u64 {
+    *STARTUP_READY_MS.get_or_init(|| {
+        APP_START
+            .get()
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    })
+}
+
+#[tauri::command]
+async fn get_runtime_metrics(
+    service_pid: Option<u32>,
+) -> Result<RuntimePerformanceMetrics, String> {
+    tauri::async_runtime::spawn_blocking(move || RuntimePerformanceMetrics {
+        startup_ms: STARTUP_READY_MS.get().copied(),
+        ui_working_set_kb: read_process_working_set_kb(None),
+        service_working_set_kb: service_pid.and_then(|p| read_process_working_set_kb(Some(p))),
+        launch_at_login: win_helpers::get_launch_at_login(),
+        tray_ready: true,
+    })
+    .await
+    .map_err(|e| format!("Runtime metrics task failed: {e}"))
+}
+
 fn main() {
+    let _ = APP_START.set(Instant::now());
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    let shared_tray = Arc::new(Mutex::new(TraySharedState {
+        last_profile_id: None,
+        last_state: None,
+        minimize_to_tray: true,
+    }));
+
     tauri::Builder::default()
+        .manage(AppRuntimeState {
+            tray: Arc::clone(&shared_tray),
+            stability_tracker: Mutex::new(StabilityTracker::default()),
+        })
+        .setup(move |app| {
+            let handle = app.handle();
+            init_system_tray(handle, Arc::clone(&shared_tray))?;
+            if start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<AppRuntimeState>();
+                let min_to_tray = state
+                    .tray
+                    .lock()
+                    .map(|g| g.minimize_to_tray)
+                    .unwrap_or(false);
+                if min_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             probe_service,
             ensure_service_running,
@@ -356,19 +810,36 @@ fn main() {
             import_profile,
             import_manual_profile,
             rename_profile,
+            update_profile_metadata,
             set_profile_favorite,
             delete_profile,
             export_profile_confirmed,
             probe_profile,
+            auto_probe_mtu,
             connect_profile,
             disconnect_tunnel,
             smart_connect,
             check_public_ip,
             get_protection_policy,
             set_protection_policy,
+            apply_security_preset,
             emergency_restore,
             run_leak_diagnostics,
-            export_redacted_diagnostics
+            export_redacted_diagnostics,
+            get_usage_stats,
+            clear_usage_stats,
+            export_usage_csv_file,
+            get_wifi_status,
+            get_wifi_policy,
+            set_wifi_policy,
+            trust_wifi_ssid,
+            remove_trusted_ssid,
+            get_startup_enabled,
+            set_startup_enabled,
+            set_minimize_to_tray,
+            set_selected_profile_for_tray,
+            mark_ui_ready,
+            get_runtime_metrics
         ])
         .run(tauri::generate_context!())
         .expect("error while running HoneyShield VPN application");

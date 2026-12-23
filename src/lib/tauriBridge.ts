@@ -6,26 +6,54 @@ import type {
   GeneratedKeypair,
   LeakDiagnosticsReport,
   ManualConfigInput,
+  MtuProbeResult,
   ProfileMetadata,
+  ProfileMetadataPatch,
   ProtectionPolicy,
   PublicIpResult,
+  RuntimePerformanceMetrics,
+  SecurityPresetId,
+  SecurityProfileBundle,
   SmartConnectOutcome,
   UiServiceProbe,
+  UsageStatsSnapshot,
+  WifiNetworkSnapshot,
+  WifiPolicy,
 } from '../types/ipc';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export async function probeService(): Promise<UiServiceProbe> {
+export const EMPTY_USAGE_STATS: UsageStatsSnapshot = {
+  version: 1,
+  todayDate: new Date().toISOString().slice(0, 10),
+  todayRxBytes: 0,
+  todayTxBytes: 0,
+  totalRxBytes: 0,
+  totalTxBytes: 0,
+  totalSessions: 0,
+  totalConnectedSecs: 0,
+  stabilityEvents: [],
+  latencyHistory: [],
+};
+
+export async function probeService(
+  includeDiagnostics = false,
+  includeLogs = false,
+): Promise<UiServiceProbe> {
   if (isTauriRuntime()) {
-    return invoke<UiServiceProbe>('probe_service');
+    return invoke<UiServiceProbe>('probe_service', {
+      includeDiagnostics,
+      includeLogs,
+    });
   }
   return {
     serviceReachable: false,
     status: null,
     diagnostics: null,
     logs: [],
+    usageStats: EMPTY_USAGE_STATS,
     error: 'Browser preview mode (Tauri desktop IPC requires running under Windows Tauri host).',
     os: 'windows',
     arch: 'x86_64',
@@ -80,6 +108,166 @@ export async function importManualProfile(
 
 export async function renameProfile(id: string, newName: string): Promise<ProfileMetadata> {
   return invoke<ProfileMetadata>('rename_profile', { id, newName });
+}
+
+export async function updateProfileMetadata(
+  id: string,
+  patch: ProfileMetadataPatch,
+): Promise<ProfileMetadata> {
+  return invoke<ProfileMetadata>('update_profile_metadata', { id, patch });
+}
+
+export async function autoProbeMtu(profileId: string | null = null): Promise<MtuProbeResult> {
+  if (isTauriRuntime()) {
+    return invoke<MtuProbeResult>('auto_probe_mtu', { profileId });
+  }
+  return {
+    reachable: false,
+    pathMtu: null,
+    maxPayloadBytes: null,
+    wireguard1420Ok: false,
+    note: 'Path MTU auto-probe requires Tauri Windows runtime.',
+  };
+}
+
+export async function applySecurityPreset(
+  preset: SecurityPresetId,
+): Promise<SecurityProfileBundle> {
+  if (!isTauriRuntime()) {
+    throw new Error('Security profile presets require Windows Tauri runtime.');
+  }
+  return invoke<SecurityProfileBundle>('apply_security_preset', { preset });
+}
+
+export async function getUsageStats(): Promise<UsageStatsSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<UsageStatsSnapshot>('get_usage_stats');
+  }
+  return EMPTY_USAGE_STATS;
+}
+
+export async function clearUsageStats(): Promise<UsageStatsSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<UsageStatsSnapshot>('clear_usage_stats');
+  }
+  return EMPTY_USAGE_STATS;
+}
+
+export async function exportUsageCsvFile(sessionRx: number, sessionTx: number): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('CSV file export dialog requires Windows Tauri runtime.');
+  }
+  return invoke<string>('export_usage_csv_file', { sessionRx, sessionTx });
+}
+
+export async function getWifiStatus(): Promise<WifiNetworkSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<WifiNetworkSnapshot>('get_wifi_status');
+  }
+  return {
+    hasWifiAdapter: false,
+    connected: false,
+    interfaceName: null,
+    ssid: null,
+    securityLabel: 'Browser preview mode',
+    isUnsecured: false,
+    isTrusted: false,
+    classification: 'no_wifi_adapter',
+    shouldAutoConnect: false,
+    signalQuality: null,
+  };
+}
+
+export async function getWifiPolicy(): Promise<WifiPolicy> {
+  if (isTauriRuntime()) {
+    return invoke<WifiPolicy>('get_wifi_policy');
+  }
+  return {
+    trustedSsids: [],
+    autoConnectUnknown: false,
+    autoConnectUnsecured: false,
+    warnUnsecured: true,
+    notifyNetworkChanges: false,
+  };
+}
+
+export async function setWifiPolicy(policy: WifiPolicy): Promise<WifiPolicy> {
+  if (!isTauriRuntime()) {
+    return policy;
+  }
+  return invoke<WifiPolicy>('set_wifi_policy', { policy });
+}
+
+export async function trustWifiSsid(ssid: string): Promise<WifiPolicy> {
+  return invoke<WifiPolicy>('trust_wifi_ssid', { ssid });
+}
+
+export async function removeTrustedSsid(ssid: string): Promise<WifiPolicy> {
+  return invoke<WifiPolicy>('remove_trusted_ssid', { ssid });
+}
+
+export async function getStartupEnabled(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('get_startup_enabled');
+  }
+  return false;
+}
+
+export async function setStartupEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    throw new Error('Windows auto-start registry requires Tauri Windows runtime.');
+  }
+  return invoke<boolean>('set_startup_enabled', { enabled });
+}
+
+export async function setMinimizeToTray(enabled: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('set_minimize_to_tray', { enabled });
+  }
+}
+
+export async function setSelectedProfileForTray(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('set_selected_profile_for_tray', { id });
+  }
+}
+
+export async function markUiReady(): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('mark_ui_ready');
+  }
+  return 0;
+}
+
+export async function getRuntimeMetrics(
+  servicePid: number | null,
+): Promise<RuntimePerformanceMetrics> {
+  if (isTauriRuntime()) {
+    return invoke<RuntimePerformanceMetrics>('get_runtime_metrics', { servicePid });
+  }
+  return {
+    startupMs: null,
+    uiWorkingSetKb: null,
+    serviceWorkingSetKb: null,
+    launchAtLogin: false,
+    trayReady: false,
+  };
+}
+
+export async function sendOptInDesktopNotification(title: string, body: string): Promise<void> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  try {
+    if (window.Notification.permission === 'granted') {
+      new window.Notification(title, { body });
+    } else if (window.Notification.permission === 'default') {
+      const perm = await window.Notification.requestPermission();
+      if (perm === 'granted') {
+        new window.Notification(title, { body });
+      }
+    }
+  } catch {
+    // Notification permission suppressed or unsupported.
+  }
 }
 
 export async function setProfileFavorite(id: string, favorite: boolean): Promise<ProfileMetadata> {

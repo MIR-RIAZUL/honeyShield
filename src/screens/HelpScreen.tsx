@@ -24,6 +24,7 @@ export function HelpScreen({ locale }: HelpScreenProps) {
         </h2>
         <ul style={{ margin: 0, paddingLeft: '18px' }}>
           <li>{t.help.shortcutSwitch}</li>
+          <li>{t.help.shortcutQuick}</li>
           <li>{t.help.shortcutTab}</li>
           <li>{t.help.shortcutArrows}</li>
         </ul>

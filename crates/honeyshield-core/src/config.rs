@@ -638,6 +638,100 @@ pub fn build_config_text(
     Ok(z)
 }
 
+/// Extracts optional Country / City annotations strictly from explicit WireGuard config
+/// header comments (e.g. `# Country: United States`, `# City: New York`). Never guesses location.
+pub fn extract_config_location_hints(text: &str) -> (Option<String>, Option<String>) {
+    let mut country: Option<String> = None;
+    let mut city: Option<String> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        let Some(comment) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let Some((k, v)) = comment.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() || val.len() > 64 {
+            continue;
+        }
+        if key == "country" && country.is_none() {
+            country = Some(val.to_string());
+        } else if key == "city" && city.is_none() {
+            city = Some(val.to_string());
+        }
+    }
+    (country, city)
+}
+
+/// Applies optional runtime MTU and PersistentKeepalive overrides in memory while leaving
+/// stored DPAPI backups untouched. Re-validates the resulting configuration strictly.
+pub fn apply_tunnel_overrides(
+    raw_conf: &str,
+    mtu_override: Option<u32>,
+    keepalive_override: Option<u16>,
+) -> Result<Zeroizing<String>, ConfigValidationError> {
+    if let Some(m) = mtu_override {
+        if !(1280..=1500).contains(&m) {
+            return Err(ConfigValidationError::new(
+                ConfigErrorCode::InvalidMtu,
+                None,
+                format!("MTU override {m} must be between 1280 and 1500."),
+            ));
+        }
+    }
+    if mtu_override.is_none() && keepalive_override.is_none() {
+        let z = Zeroizing::new(raw_conf.to_string());
+        parse_config_strict(&z)?;
+        return Ok(z);
+    }
+
+    let mut parsed = parse_config_strict(raw_conf)?;
+    let mtu = mtu_override.or(parsed.mtu);
+    let mut out = Zeroizing::new(String::new());
+    out.push_str("[Interface]\n");
+    out.push_str(&format!(
+        "PrivateKey = {}\n",
+        encode_base64_32(&parsed.private_key.0)
+    ));
+    let addrs: Vec<String> = parsed.addresses.iter().map(ToString::to_string).collect();
+    out.push_str(&format!("Address = {}\n", addrs.join(", ")));
+    if !parsed.dns_servers.is_empty() {
+        let dns: Vec<String> = parsed.dns_servers.iter().map(ToString::to_string).collect();
+        out.push_str(&format!("DNS = {}\n", dns.join(", ")));
+    }
+    if let Some(m) = mtu {
+        out.push_str(&format!("MTU = {m}\n"));
+    }
+    if let Some(lp) = parsed.listen_port {
+        out.push_str(&format!("ListenPort = {lp}\n"));
+    }
+    for peer in parsed.peers.drain(..) {
+        out.push_str("\n[Peer]\n");
+        out.push_str(&format!(
+            "PublicKey = {}\n",
+            encode_base64_32(&peer.public_key)
+        ));
+        if let Some(ref psk) = peer.preshared_key {
+            out.push_str(&format!("PresharedKey = {}\n", encode_base64_32(&psk.0)));
+        }
+        let ep = if peer.endpoint_host.contains(':') {
+            format!("[{}]:{}", peer.endpoint_host, peer.endpoint_port)
+        } else {
+            format!("{}:{}", peer.endpoint_host, peer.endpoint_port)
+        };
+        out.push_str(&format!("Endpoint = {ep}\n"));
+        let allowed: Vec<String> = peer.allowed_ips.iter().map(ToString::to_string).collect();
+        out.push_str(&format!("AllowedIPs = {}\n", allowed.join(", ")));
+        if let Some(ka) = keepalive_override.or(peer.persistent_keepalive) {
+            out.push_str(&format!("PersistentKeepalive = {ka}\n"));
+        }
+    }
+    parse_config_strict(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +799,32 @@ mod tests {
         let built = build_config_text(&manual).expect("manual build");
         let summary = parse_config_summary(&built).expect("built conf parses");
         assert_eq!(summary.addresses, vec!["10.8.0.2/32"]);
+    }
+
+    #[test]
+    fn extracts_explicit_location_hints_and_applies_runtime_overrides() {
+        let raw = format!(
+            "# Country: Netherlands\n# City: Amsterdam\n[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nAddress = 10.2.0.2/32\nMTU = 1420\n[Peer]\nPublicKey = {TEST_DUMMY_KEY_B}\nEndpoint = 198.51.100.12:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let (country, city) = extract_config_location_hints(&raw);
+        assert_eq!(country.as_deref(), Some("Netherlands"));
+        assert_eq!(city.as_deref(), Some("Amsterdam"));
+
+        let no_hints = format!(
+            "[Interface]\nPrivateKey = {TEST_DUMMY_KEY_A}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {TEST_DUMMY_KEY_B}\nEndpoint = 198.51.100.12:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        assert_eq!(extract_config_location_hints(&no_hints), (None, None));
+
+        let overridden =
+            apply_tunnel_overrides(&raw, Some(1380), Some(15)).expect("valid overrides");
+        let parsed = parse_config_strict(&overridden).expect("re-parses cleanly");
+        assert_eq!(parsed.mtu, Some(1380));
+        assert_eq!(parsed.peers[0].persistent_keepalive, Some(15));
+        assert_eq!(
+            apply_tunnel_overrides(&raw, Some(900), None)
+                .unwrap_err()
+                .code,
+            ConfigErrorCode::InvalidMtu
+        );
     }
 }

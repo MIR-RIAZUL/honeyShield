@@ -160,11 +160,40 @@ export interface ServiceLogEntry {
   message: string;
 }
 
+export interface StabilityEvent {
+  timestampUnix: number;
+  kind: 'connected' | 'disconnected' | 'reconnecting' | 'reconnected' | 'dropped' | 'error';
+  profileName: string;
+  reason: string;
+  durationSecs: number | null;
+}
+
+export interface LatencySample {
+  timestampUnix: number;
+  pingMs: number | null;
+  jitterMs: number | null;
+  lossPct: number;
+}
+
+export interface UsageStatsSnapshot {
+  version: number;
+  todayDate: string;
+  todayRxBytes: number;
+  todayTxBytes: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
+  totalSessions: number;
+  totalConnectedSecs: number;
+  stabilityEvents: StabilityEvent[];
+  latencyHistory: LatencySample[];
+}
+
 export interface UiServiceProbe {
   serviceReachable: boolean;
   status: ServiceStatusSnapshot | null;
   diagnostics: DiagnosticsSnapshot | null;
   logs: ServiceLogEntry[];
+  usageStats: UsageStatsSnapshot;
   error: string | null;
   os: string;
   arch: string;
@@ -200,7 +229,66 @@ export interface ProfileMetadata {
   lastJitterMs: number | null;
   lastLossPct: number | null;
   lastProbedUnix: number | null;
+  country: string | null;
+  city: string | null;
+  protocol: string;
+  loadPct: number | null;
+  mtuOverride: number | null;
+  keepaliveOverride: number | null;
   summary: ConfigSummary;
+}
+
+export interface ProfileMetadataPatch {
+  name: string | null;
+  country: string | null;
+  city: string | null;
+  mtuOverride: number | null;
+  keepaliveOverride: number | null;
+}
+
+export type SecurityPresetId = 'everyday' | 'travel' | 'lockdown';
+
+export interface SecurityProfileBundle {
+  id: SecurityPresetId;
+  policy: ProtectionPolicy;
+  autoConnectUnknownWifi: boolean;
+  autoConnectUnsecuredWifi: boolean;
+}
+
+export type WifiTrustClassification =
+  | 'no_wifi_adapter'
+  | 'wifi_disconnected'
+  | 'trusted'
+  | 'unknown'
+  | 'unsecured';
+
+export interface WifiPolicy {
+  trustedSsids: string[];
+  autoConnectUnknown: boolean;
+  autoConnectUnsecured: boolean;
+  warnUnsecured: boolean;
+  notifyNetworkChanges: boolean;
+}
+
+export interface WifiNetworkSnapshot {
+  hasWifiAdapter: boolean;
+  connected: boolean;
+  interfaceName: string | null;
+  ssid: string | null;
+  securityLabel: string;
+  isUnsecured: boolean;
+  isTrusted: boolean;
+  classification: WifiTrustClassification;
+  shouldAutoConnect: boolean;
+  signalQuality: number | null;
+}
+
+export interface RuntimePerformanceMetrics {
+  startupMs: number | null;
+  uiWorkingSetKb: number | null;
+  serviceWorkingSetKb: number | null;
+  launchAtLogin: boolean;
+  trayReady: boolean;
 }
 
 export interface ManualConfigInput {

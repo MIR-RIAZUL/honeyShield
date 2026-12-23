@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { GlobeLock, LifeBuoy, Network, Shield, ShieldAlert, Wifi } from 'lucide-react';
+import { GlobeLock, LifeBuoy, Network, Plus, Shield, ShieldAlert, Wifi, X } from 'lucide-react';
 import { getDictionary, type Locale } from '../i18n';
 import { isTauriRuntime } from '../lib/tauriBridge';
 import type {
@@ -8,7 +8,10 @@ import type {
   Ipv6Mode,
   KillSwitchMode,
   ProtectionPolicy,
+  SecurityPresetId,
   UiServiceProbe,
+  WifiNetworkSnapshot,
+  WifiPolicy,
 } from '../types/ipc';
 import { StatusPill } from '../components/StatusPill';
 
@@ -17,11 +20,17 @@ interface ProtectionScreenProps {
   probe: UiServiceProbe | null;
   policy: ProtectionPolicy;
   onApplyPolicy: (policy: ProtectionPolicy) => Promise<void>;
+  onApplyPreset: (preset: SecurityPresetId) => Promise<void>;
   onEmergencyRestore: () => Promise<EmergencyRestoreReport | null>;
   policyBusy: boolean;
   policyError: string | null;
   policySuccess: string | null;
   restoreReport: EmergencyRestoreReport | null;
+  wifiStatus: WifiNetworkSnapshot | null;
+  wifiPolicy: WifiPolicy;
+  onUpdateWifiPolicy: (next: WifiPolicy) => Promise<void>;
+  onTrustWifiSsid: (ssid: string) => Promise<void>;
+  onRemoveTrustedSsid: (ssid: string) => Promise<void>;
 }
 
 export function ProtectionScreen({
@@ -29,17 +38,24 @@ export function ProtectionScreen({
   probe,
   policy,
   onApplyPolicy,
+  onApplyPreset,
   onEmergencyRestore,
   policyBusy,
   policyError,
   policySuccess,
   restoreReport,
+  wifiStatus,
+  wifiPolicy,
+  onUpdateWifiPolicy,
+  onTrustWifiSsid,
+  onRemoveTrustedSsid,
 }: ProtectionScreenProps) {
   const t = getDictionary(locale);
   const [draft, setDraft] = useState<ProtectionPolicy>(policy);
   const [customDnsText, setCustomDnsText] = useState(policy.customDns.join(', '));
   const [dohUrl, setDohUrl] = useState(policy.dohTemplate ?? 'https://dns.quad9.net/dns-query');
   const [dotHost, setDotHost] = useState(policy.dotHostname ?? 'dns.quad9.net');
+  const [ssidInput, setSsidInput] = useState('');
 
   useEffect(() => {
     setDraft(policy);
@@ -51,6 +67,36 @@ export function ProtectionScreen({
   const reachable = probe?.serviceReachable ?? false;
   const st = probe?.status ?? null;
   const canApply = isTauriRuntime() && reachable && !policyBusy;
+
+  const activePreset: SecurityPresetId | null =
+    policy.killSwitch === 'strict_boot' && !policy.allowLan && policy.ipv6Mode === 'block_all'
+      ? 'lockdown'
+      : policy.killSwitch === 'dynamic' &&
+          !policy.allowLan &&
+          policy.dnsMode === 'do_h' &&
+          policy.ipv6Mode === 'block_all' &&
+          wifiPolicy.autoConnectUnknown
+        ? 'travel'
+        : policy.killSwitch === 'off' && policy.allowLan && !wifiPolicy.autoConnectUnknown
+          ? 'everyday'
+          : null;
+
+  const wifiTone =
+    wifiStatus?.classification === 'trusted'
+      ? 'safe'
+      : wifiStatus?.classification === 'unsecured' || wifiStatus?.classification === 'unknown'
+        ? 'warn'
+        : 'neutral';
+
+  const wifiLabel = !wifiStatus?.hasWifiAdapter
+    ? t.protection.wifiAdapterNone
+    : !wifiStatus.connected
+      ? t.protection.wifiDisconnected
+      : wifiStatus.classification === 'trusted'
+        ? t.protection.wifiTrustedBadge
+        : wifiStatus.classification === 'unsecured'
+          ? t.protection.wifiUnsecuredBadge
+          : t.protection.wifiUnknownBadge;
 
   const handleSave = async () => {
     const parsedDns = customDnsText
@@ -73,6 +119,157 @@ export function ProtectionScreen({
         </h1>
         <p className="page-subtitle">{t.protection.subtitle}</p>
       </header>
+
+      <article className="card stack-md">
+        <div>
+          <h2 className="card-title">{t.protection.presetsTitle}</h2>
+          <p className="muted-text">{t.protection.presetsSubtitle}</p>
+        </div>
+
+        <div className="preset-grid" role="group" aria-label={t.protection.presetsTitle}>
+          {(
+            [
+              ['everyday', t.protection.presetEverydayTitle, t.protection.presetEverydayDesc],
+              ['travel', t.protection.presetTravelTitle, t.protection.presetTravelDesc],
+              ['lockdown', t.protection.presetLockdownTitle, t.protection.presetLockdownDesc],
+            ] as const
+          ).map(([id, label, desc]) => (
+            <button
+              key={id}
+              type="button"
+              className={`preset-card ${activePreset === id ? 'preset-card--active' : ''}`}
+              aria-pressed={activePreset === id}
+              disabled={!canApply}
+              onClick={() => void onApplyPreset(id)}
+            >
+              <strong>{label}</strong>
+              <span className="muted-text" style={{ fontSize: '12px' }}>
+                {desc}
+              </span>
+            </button>
+          ))}
+        </div>
+      </article>
+
+      <article className="card stack-md">
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
+          <h2 className="card-title" style={{ margin: 0 }}>
+            <Wifi size={16} aria-hidden="true" />
+            <span>{t.protection.wifiTitle}</span>
+          </h2>
+          <StatusPill tone={wifiTone} label={wifiLabel} />
+        </div>
+
+        {wifiStatus?.hasWifiAdapter && wifiStatus.connected && (
+          <div className="btn-row">
+            <span className="mono" style={{ fontSize: '12.5px' }}>
+              {wifiStatus.ssid ?? t.common.unknown} · {wifiStatus.securityLabel}
+              {wifiStatus.signalQuality != null ? ` (${wifiStatus.signalQuality}%)` : ''}
+            </span>
+            {wifiStatus.ssid && !wifiStatus.isTrusted && (
+              <button
+                type="button"
+                className="btn"
+                disabled={!isTauriRuntime()}
+                onClick={() => {
+                  if (wifiStatus.ssid) void onTrustWifiSsid(wifiStatus.ssid);
+                }}
+              >
+                {t.protection.wifiTrustBtn}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="stack-md">
+          <div>
+            <span className="field-label">{t.protection.wifiTrustedListLabel}</span>
+            <div className="btn-row" style={{ marginTop: '6px' }}>
+              <input
+                type="text"
+                className="field-input"
+                style={{ maxWidth: '260px' }}
+                placeholder={t.protection.wifiAddPlaceholder}
+                aria-label={t.protection.wifiAddPlaceholder}
+                value={ssidInput}
+                onChange={(e) => setSsidInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn"
+                disabled={!isTauriRuntime() || !ssidInput.trim()}
+                onClick={async () => {
+                  const s = ssidInput.trim();
+                  if (!s) return;
+                  await onTrustWifiSsid(s);
+                  setSsidInput('');
+                }}
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>{t.protection.wifiAddBtn}</span>
+              </button>
+            </div>
+            {wifiPolicy.trustedSsids.length > 0 && (
+              <div className="btn-row" style={{ marginTop: '8px' }}>
+                {wifiPolicy.trustedSsids.map((ssid) => (
+                  <span key={ssid} className="chip">
+                    <span className="mono">{ssid}</span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: '20px', height: '20px', border: 'none' }}
+                      aria-label={`${t.servers.deleteBtn} ${ssid}`}
+                      disabled={!isTauriRuntime()}
+                      onClick={() => void onRemoveTrustedSsid(ssid)}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {(
+            [
+              ['autoConnectUnknown', t.protection.wifiAutoUnknown],
+              ['autoConnectUnsecured', t.protection.wifiAutoUnsecured],
+              ['warnUnsecured', t.protection.wifiWarnUnsecured],
+              ['notifyNetworkChanges', t.protection.wifiNotifyChanges],
+            ] as const
+          ).map(([field, label]) => (
+            <div key={field} className="setting-row">
+              <span>{label}</span>
+              <div className="segmented" role="group" aria-label={label}>
+                <button
+                  type="button"
+                  className="segmented-btn"
+                  aria-pressed={!wifiPolicy[field]}
+                  onClick={() => void onUpdateWifiPolicy({ ...wifiPolicy, [field]: false })}
+                >
+                  {t.common.no}
+                </button>
+                <button
+                  type="button"
+                  className="segmented-btn"
+                  aria-pressed={wifiPolicy[field]}
+                  onClick={() => void onUpdateWifiPolicy({ ...wifiPolicy, [field]: true })}
+                >
+                  {t.common.yes}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </article>
 
       <article className="card stack-md">
         <div

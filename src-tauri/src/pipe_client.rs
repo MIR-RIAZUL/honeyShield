@@ -1,8 +1,10 @@
 use honeyshield_shared::{IpcRequest, IpcResponse};
 
 #[cfg(windows)]
-pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+mod win_pipe {
+    use super::*;
     use honeyshield_shared::{decode_frame, encode_frame, MAX_IPC_FRAME_BYTES, PIPE_NAME};
+    use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING,
@@ -12,40 +14,58 @@ pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
     const GENERIC_READ_FLAG: u32 = 0x8000_0000;
     const GENERIC_WRITE_FLAG: u32 = 0x4000_0000;
 
-    let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-    let frame = encode_frame(req).map_err(|e| e.to_string())?;
+    struct OwnedPipe(HANDLE);
+    unsafe impl Send for OwnedPipe {}
 
-    unsafe {
-        let mut waited = false;
-        for _ in 0..3 {
-            if WaitNamedPipeW(pipe_w.as_ptr(), 400) != 0 {
-                waited = true;
-                break;
+    impl Drop for OwnedPipe {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.0);
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        if !waited {
-            let err = GetLastError();
-            return Err(format!(
-                "HoneyShieldService pipe unavailable (Win32 {err}). Service is not running."
-            ));
-        }
+    }
 
-        let handle: HANDLE = CreateFileW(
-            pipe_w.as_ptr(),
-            GENERIC_READ_FLAG | GENERIC_WRITE_FLAG,
-            0,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            let err = GetLastError();
-            return Err(format!("CreateFileW on pipe failed (Win32 {err})."));
-        }
+    static CACHED_PIPE: OnceLock<Mutex<Option<OwnedPipe>>> = OnceLock::new();
 
-        let res = (|| -> Result<IpcResponse, String> {
+    fn open_pipe() -> Result<OwnedPipe, String> {
+        let pipe_w: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut waited = false;
+            for _ in 0..2 {
+                if WaitNamedPipeW(pipe_w.as_ptr(), 350) != 0 {
+                    waited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            if !waited {
+                let err = GetLastError();
+                return Err(format!(
+                    "HoneyShieldService pipe unavailable (Win32 {err}). Service is not running."
+                ));
+            }
+
+            let handle: HANDLE = CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_READ_FLAG | GENERIC_WRITE_FLAG,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                return Err(format!("CreateFileW on pipe failed (Win32 {err})."));
+            }
+            Ok(OwnedPipe(handle))
+        }
+    }
+
+    fn exchange_once(handle: HANDLE, frame: &[u8]) -> Result<IpcResponse, String> {
+        unsafe {
             let mut offset = 0usize;
             while offset < frame.len() {
                 let mut written: u32 = 0;
@@ -106,11 +126,34 @@ pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
             }
 
             decode_frame::<IpcResponse>(&resp_buf).map_err(|e| e.to_string())
-        })();
-
-        CloseHandle(handle);
-        res
+        }
     }
+
+    pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+        let frame = encode_frame(req).map_err(|e| e.to_string())?;
+        let slot = CACHED_PIPE.get_or_init(|| Mutex::new(None));
+        let mut guard = slot
+            .lock()
+            .map_err(|_| "IPC client mutex poisoned.".to_string())?;
+
+        if let Some(ref pipe) = *guard {
+            if let Ok(resp) = exchange_once(pipe.0, &frame) {
+                return Ok(resp);
+            }
+            // Stale or broken pipe (e.g., service restarted): drop handle and reconnect cleanly once.
+            *guard = None;
+        }
+
+        let pipe = open_pipe()?;
+        let resp = exchange_once(pipe.0, &frame)?;
+        *guard = Some(pipe);
+        Ok(resp)
+    }
+}
+
+#[cfg(windows)]
+pub fn send_ipc_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+    win_pipe::send_ipc_request(req)
 }
 
 #[cfg(not(windows))]

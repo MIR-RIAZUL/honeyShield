@@ -130,6 +130,88 @@ mod inner {
     pub fn pick_export_conf_path(default_name: &str) -> Option<PathBuf> {
         pick_save_file_path(default_name, "conf", "WireGuard Config")
     }
+
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_VALUE_NAME: &str = "HoneyShieldVPN";
+
+    /// Checks whether per-user opt-in startup launch is configured in HKCU Run.
+    pub fn get_launch_at_login() -> bool {
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+        };
+        let subkey_w = to_wstr(RUN_SUBKEY);
+        let val_w = to_wstr(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut ty: u32 = 0;
+            let mut len: u32 = 0;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            );
+            RegCloseKey(hkey);
+            rc == 0 && ty == REG_SZ && len >= 4
+        }
+    }
+
+    /// Enables or disables per-user Windows sign-in auto-start (`--minimized` to system tray).
+    pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+        use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+            KEY_WRITE, REG_SZ,
+        };
+        let subkey_w = to_wstr(RUN_SUBKEY);
+        let val_w = to_wstr(RUN_VALUE_NAME);
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            let open_err = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if open_err != 0 {
+                return Err(format!("RegOpenKeyExW(HKCU Run) failed: Win32 {open_err}"));
+            }
+            if enabled {
+                let exe = std::env::current_exe().map_err(|e| {
+                    RegCloseKey(hkey);
+                    format!("current_exe failed: {e}")
+                })?;
+                let cmd_w = to_wstr(&format!("\"{}\" --minimized", exe.display()));
+                let byte_len = (cmd_w.len() * std::mem::size_of::<u16>()) as u32;
+                let rc = RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    cmd_w.as_ptr() as *const u8,
+                    byte_len,
+                );
+                RegCloseKey(hkey);
+                if rc != 0 {
+                    return Err(format!("RegSetValueExW failed: Win32 {rc}"));
+                }
+                Ok(true)
+            } else {
+                let rc = RegDeleteValueW(hkey, val_w.as_ptr());
+                RegCloseKey(hkey);
+                if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+                    return Err(format!("RegDeleteValueW failed: Win32 {rc}"));
+                }
+                Ok(false)
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -155,9 +237,17 @@ mod inner {
     pub fn pick_export_conf_path(_default_name: &str) -> Option<PathBuf> {
         None
     }
+
+    pub fn get_launch_at_login() -> bool {
+        false
+    }
+
+    pub fn set_launch_at_login(_enabled: bool) -> Result<bool, String> {
+        Err("Windows startup registry is only supported on Windows.".to_string())
+    }
 }
 
 pub use inner::{
-    elevate_ensure_service_running, elevate_service_command, pick_export_conf_path,
-    pick_save_file_path,
+    elevate_ensure_service_running, elevate_service_command, get_launch_at_login,
+    pick_export_conf_path, pick_save_file_path, set_launch_at_login,
 };

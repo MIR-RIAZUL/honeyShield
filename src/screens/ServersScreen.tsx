@@ -8,6 +8,7 @@ import {
   Pencil,
   Power,
   QrCode,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -17,6 +18,7 @@ import { getDictionary, type Locale } from '../i18n';
 import { formatConfigError } from '../i18n/errors';
 import { decodeQrImageFile } from '../lib/qrDecode';
 import {
+  autoProbeMtu,
   deleteProfile,
   exportProfileConfirmed,
   generateWireGuardKeypair,
@@ -26,6 +28,7 @@ import {
   probeProfile,
   renameProfile,
   setProfileFavorite,
+  updateProfileMetadata,
   validateConfigPreview,
 } from '../lib/tauriBridge';
 import type { ConfigSummary, ProfileMetadata, SmartConnectScore } from '../types/ipc';
@@ -43,7 +46,7 @@ interface ServersScreenProps {
 }
 
 type ImportTab = 'file' | 'paste' | 'qr' | 'manual';
-type ListFilter = 'all' | 'favorites' | 'recent';
+type ListFilter = 'all' | 'favorites' | 'recent' | 'lowest_ping' | 'protocol';
 
 // Clearly synthetic RFC 5737 IP + non-zero dummy base64 keys for preview testing.
 const SYNTHETIC_EXAMPLE_CONF = `[Interface]
@@ -77,6 +80,14 @@ export function ServersScreen({
   const [probingId, setProbingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCountry, setEditCountry] = useState('');
+  const [editCity, setEditCity] = useState('');
+  const [editMtu, setEditMtu] = useState('');
+  const [editKeepalive, setEditKeepalive] = useState('');
+  const [probingMtu, setProbingMtu] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [exportCandidate, setExportCandidate] = useState<ProfileMetadata | null>(null);
   const [listMessage, setListMessage] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -106,16 +117,31 @@ export function ServersScreen({
     .filter((p) => {
       if (filter === 'favorites' && !p.favorite) return false;
       if (filter === 'recent' && !p.lastConnectedUnix) return false;
+      if (filter === 'protocol' && !(p.protocol || 'WireGuardNT').toLowerCase().includes('wireguard')) {
+        return false;
+      }
       if (search.trim()) {
         const q = search.trim().toLowerCase();
         const ep = (p.summary.peers[0]?.endpointRedacted ?? '').toLowerCase();
-        return p.name.toLowerCase().includes(q) || ep.includes(q);
+        const country = (p.country ?? '').toLowerCase();
+        const city = (p.city ?? '').toLowerCase();
+        const proto = (p.protocol || 'WireGuardNT').toLowerCase();
+        return (
+          p.name.toLowerCase().includes(q) ||
+          ep.includes(q) ||
+          country.includes(q) ||
+          city.includes(q) ||
+          proto.includes(q)
+        );
       }
       return true;
     })
     .sort((a, b) => {
       if (filter === 'recent') {
         return (b.lastConnectedUnix ?? 0) - (a.lastConnectedUnix ?? 0);
+      }
+      if (filter === 'lowest_ping') {
+        return (a.lastPingMs ?? Number.MAX_SAFE_INTEGER) - (b.lastPingMs ?? Number.MAX_SAFE_INTEGER);
       }
       return Number(b.favorite) - Number(a.favorite) || a.name.localeCompare(b.name);
     });
@@ -272,8 +298,8 @@ export function ServersScreen({
             onChange={(e) => setSearch(e.target.value)}
           />
 
-          <div className="segmented" role="group" aria-label="Filter profiles">
-            {(['all', 'favorites', 'recent'] as const).map((f) => (
+          <div className="segmented" role="group" aria-label="Filter profiles" style={{ flexWrap: 'wrap' }}>
+            {(['all', 'favorites', 'recent', 'lowest_ping', 'protocol'] as const).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -285,11 +311,19 @@ export function ServersScreen({
                   ? t.servers.filterAll
                   : f === 'favorites'
                     ? t.servers.filterFavorites
-                    : t.servers.filterRecent}
+                    : f === 'recent'
+                      ? t.servers.filterRecent
+                      : f === 'lowest_ping'
+                        ? t.servers.filterLowestPing
+                        : t.servers.filterProtocol}
               </button>
             ))}
           </div>
         </div>
+
+        <p className="muted-text" style={{ fontSize: '12px' }}>
+          {t.servers.byoFeedNote}
+        </p>
 
         {listMessage && <div className="alert-ok">{listMessage}</div>}
         {listError && (
@@ -401,6 +435,190 @@ export function ServersScreen({
                             : 'Not pinged'}
                       </span>
                     </div>
+
+                    <div className="server-meta" style={{ marginTop: '6px' }}>
+                      <span className="chip">
+                        {p.country || p.city
+                          ? [p.city, p.country].filter(Boolean).join(', ')
+                          : t.servers.locationUnspecified}
+                      </span>
+                      <span className="chip mono">
+                        {!p.protocol || p.protocol === 'wireguard_nt'
+                          ? t.servers.protocolBadge
+                          : p.protocol}
+                      </span>
+                      {p.loadPct != null && (
+                        <span className="chip mono">
+                          {t.servers.loadApiLabel}: {p.loadPct}%
+                        </span>
+                      )}
+                      {(p.mtuOverride ?? p.summary.mtu) != null && (
+                        <span className="chip mono">MTU {p.mtuOverride ?? p.summary.mtu}</span>
+                      )}
+                      {(p.keepaliveOverride ?? p.summary.peers[0]?.persistentKeepalive) != null && (
+                        <span className="chip mono">
+                          KA {p.keepaliveOverride ?? p.summary.peers[0]?.persistentKeepalive}s
+                        </span>
+                      )}
+                    </div>
+
+                    {editingId === p.id && (
+                      <div className="edit-panel stack-md">
+                        <div className="field-grid">
+                          <div>
+                            <label className="field-label" htmlFor={`edit-name-${p.id}`}>
+                              {t.servers.profileNameLabel}
+                            </label>
+                            <input
+                              id={`edit-name-${p.id}`}
+                              type="text"
+                              className="field-input"
+                              value={editName}
+                              onChange={(e) => setEditName(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor={`edit-country-${p.id}`}>
+                              {t.servers.countryLabel}
+                            </label>
+                            <input
+                              id={`edit-country-${p.id}`}
+                              type="text"
+                              className="field-input"
+                              placeholder="e.g. United States"
+                              value={editCountry}
+                              onChange={(e) => setEditCountry(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor={`edit-city-${p.id}`}>
+                              {t.servers.cityLabel}
+                            </label>
+                            <input
+                              id={`edit-city-${p.id}`}
+                              type="text"
+                              className="field-input"
+                              placeholder="e.g. Dallas"
+                              value={editCity}
+                              onChange={(e) => setEditCity(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor={`edit-mtu-${p.id}`}>
+                              {t.servers.mtuOverrideLabel}
+                            </label>
+                            <div className="btn-row">
+                              <input
+                                id={`edit-mtu-${p.id}`}
+                                type="number"
+                                min={1280}
+                                max={1500}
+                                className="field-input mono"
+                                placeholder="Auto (1420)"
+                                value={editMtu}
+                                onChange={(e) => setEditMtu(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={!isTauriRuntime() || probingMtu}
+                                onClick={async () => {
+                                  setListError(null);
+                                  setProbingMtu(true);
+                                  try {
+                                    const res = await autoProbeMtu(p.id);
+                                    if (res.pathMtu != null) {
+                                      setEditMtu(String(res.pathMtu));
+                                    }
+                                    setListMessage(res.note);
+                                  } catch (err) {
+                                    setListError(err instanceof Error ? err.message : String(err));
+                                  } finally {
+                                    setProbingMtu(false);
+                                  }
+                                }}
+                              >
+                                {probingMtu ? t.common.checking : t.servers.autoProbeMtuBtn}
+                              </button>
+                            </div>
+                          </div>
+                          <div>
+                            <label className="field-label" htmlFor={`edit-ka-${p.id}`}>
+                              {t.servers.keepaliveOverrideLabel}
+                            </label>
+                            <div className="btn-row">
+                              <input
+                                id={`edit-ka-${p.id}`}
+                                type="number"
+                                min={0}
+                                max={65535}
+                                className="field-input mono"
+                                placeholder="25"
+                                value={editKeepalive}
+                                onChange={(e) => setEditKeepalive(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => setEditKeepalive('25')}
+                              >
+                                25s
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => setEditKeepalive('15')}
+                              >
+                                15s (CGNAT)
+                              </button>
+                            </div>
+                            <p className="muted-text" style={{ marginTop: '4px', fontSize: '11.5px' }}>
+                              {t.servers.keepaliveGuide}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="btn-row">
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={savingEdit}
+                            onClick={async () => {
+                              setListError(null);
+                              setSavingEdit(true);
+                              try {
+                                const parsedMtu = editMtu.trim() ? Number(editMtu.trim()) : null;
+                                const parsedKa = editKeepalive.trim()
+                                  ? Number(editKeepalive.trim())
+                                  : null;
+                                await updateProfileMetadata(p.id, {
+                                  name: editName.trim() || null,
+                                  country: editCountry.trim() ? editCountry.trim() : null,
+                                  city: editCity.trim() ? editCity.trim() : null,
+                                  mtuOverride:
+                                    parsedMtu != null && Number.isFinite(parsedMtu)
+                                      ? parsedMtu
+                                      : null,
+                                  keepaliveOverride:
+                                    parsedKa != null && Number.isFinite(parsedKa) ? parsedKa : null,
+                                });
+                                setEditingId(null);
+                                await onProfilesChanged();
+                              } catch (err) {
+                                setListError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setSavingEdit(false);
+                              }
+                            }}
+                          >
+                            {t.common.confirm}
+                          </button>
+                          <button type="button" className="btn" onClick={() => setEditingId(null)}>
+                            {t.common.cancel}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="btn-row">
@@ -446,6 +664,29 @@ export function ServersScreen({
                     >
                       <Power size={14} aria-hidden="true" />
                       <span>{t.servers.connectProfileBtn}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-expanded={editingId === p.id}
+                      onClick={() => {
+                        if (editingId === p.id) {
+                          setEditingId(null);
+                        } else {
+                          setEditingId(p.id);
+                          setEditName(p.name);
+                          setEditCountry(p.country ?? '');
+                          setEditCity(p.city ?? '');
+                          setEditMtu(p.mtuOverride != null ? String(p.mtuOverride) : '');
+                          setEditKeepalive(
+                            p.keepaliveOverride != null ? String(p.keepaliveOverride) : '',
+                          );
+                        }
+                      }}
+                    >
+                      <SlidersHorizontal size={14} aria-hidden="true" />
+                      <span>{t.servers.editBtn}</span>
                     </button>
 
                     <button
@@ -765,6 +1006,9 @@ export function ServersScreen({
                   value={mKeepalive}
                   onChange={(e) => setMKeepalive(e.target.value)}
                 />
+                <p className="muted-text" style={{ marginTop: '4px', fontSize: '11.5px' }}>
+                  {t.servers.keepaliveGuide}
+                </p>
               </div>
             </div>
 
