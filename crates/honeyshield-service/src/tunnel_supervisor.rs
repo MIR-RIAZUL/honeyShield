@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use honeyshield_core::config::{parse_config_strict, CidrPrefix, ParsedConfig};
 use honeyshield_core::{
     classify_route_target, list_active_adapter_dns, probe_icmp_host, query_dns_udp,
-    redact_endpoint, RouteTargetKind,
+    redact_endpoint, DnsQueryBind, RouteTargetKind,
 };
 use honeyshield_shared::{
     ConnectionState, DnsBlocklistChunkEntry, DnsFilterPolicy, DnsFilterSnapshot,
@@ -387,15 +387,21 @@ fn resolve_peer_endpoints(
         }
 
         // Fallback when Kill Switch WFP blocks svchost/dnscache: honeyshield-service.exe
-        // is permitted by ALE_APP_ID weight 15, so query active physical NIC DNS directly via UDP 53.
+        // is permitted by ALE_APP_ID weight 15, so query active physical NIC DNS bound to that adapter.
         let mut fallback_sa = None;
         if let Ok(adapters) = list_active_adapter_dns() {
             'outer: for ad in adapters {
                 if ad.friendly_name.eq_ignore_ascii_case("HoneyShield") {
                     continue;
                 }
+                let bind = DnsQueryBind {
+                    local_ip: ad.local_v4.map(IpAddr::V4),
+                    if_index: (ad.if_index != 0).then_some(ad.if_index),
+                };
                 for dns_ip in ad.dns_servers {
-                    if let Ok(ips) = query_dns_udp(dns_ip, &peer.endpoint_host, 1200, false) {
+                    if let Ok(ips) =
+                        query_dns_udp(dns_ip, &peer.endpoint_host, 1200, false, Some(&bind))
+                    {
                         if let Some(&ip) = ips.first() {
                             fallback_sa = Some(SocketAddr::new(ip, peer.endpoint_port));
                             break 'outer;
@@ -596,7 +602,10 @@ fn sync_protection_fields(
 fn resolve_split_prefixes(
     split: &SplitTunnelPolicy,
     resolved_peer_endpoints: &[SocketAddr],
-    dns_servers: &[Ipv4Addr],
+    phys_dns: &[Ipv4Addr],
+    phys_bind: Option<DnsQueryBind>,
+    tunnel_dns: &[Ipv4Addr],
+    tunnel_bind: Option<DnsQueryBind>,
 ) -> (Vec<CidrPrefix>, Vec<CidrPrefix>) {
     if !split.enabled {
         return (Vec::new(), Vec::new());
@@ -646,9 +655,21 @@ fn resolve_split_prefixes(
                 }
             }
             RouteTargetKind::Domain => {
+                let (servers, bind_opt, allow_system_fallback) = match rule.action {
+                    SplitRouteAction::Direct => (phys_dns, phys_bind, tunnel_bind.is_none()),
+                    SplitRouteAction::Tunnel => {
+                        if tunnel_bind.is_some() && !tunnel_dns.is_empty() {
+                            (tunnel_dns, tunnel_bind, false)
+                        } else {
+                            (phys_dns, phys_bind, tunnel_bind.is_none())
+                        }
+                    }
+                };
                 let mut resolved_ips: Vec<IpAddr> = Vec::new();
-                for &d_ip in dns_servers {
-                    if let Ok(ips) = query_dns_udp(IpAddr::V4(d_ip), trimmed, 900, false) {
+                for &d_ip in servers {
+                    if let Ok(ips) =
+                        query_dns_udp(IpAddr::V4(d_ip), trimmed, 900, false, bind_opt.as_ref())
+                    {
                         for ip in ips {
                             if ip.is_ipv4() && !resolved_ips.contains(&ip) {
                                 resolved_ips.push(ip);
@@ -659,7 +680,7 @@ fn resolve_split_prefixes(
                         }
                     }
                 }
-                if resolved_ips.is_empty() {
+                if resolved_ips.is_empty() && allow_system_fallback {
                     if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
                         for sa in addrs {
                             let ip = sa.ip();
@@ -893,8 +914,18 @@ fn bring_up_tunnel(
         .as_ref()
         .map(|p| p.dns_v4.clone())
         .unwrap_or_default();
-    let (direct_cidrs, tunnel_cidrs) =
-        resolve_split_prefixes(split_policy, &resolved, &split_dns_list);
+    let phys_dns_bind = phys_uplink.as_ref().map(|p| DnsQueryBind {
+        local_ip: p.local_v4.map(IpAddr::V4),
+        if_index: Some(p.if_index),
+    });
+    let (direct_cidrs, tunnel_cidrs) = resolve_split_prefixes(
+        split_policy,
+        &resolved,
+        &split_dns_list,
+        phys_dns_bind,
+        &[],
+        None,
+    );
 
     let full_tunnel_v4 = cfg.peers.iter().any(|p| {
         p.allowed_ips
@@ -1395,8 +1426,30 @@ fn supervisor_loop(
                             .as_ref()
                             .map(|p| p.dns_v4.clone())
                             .unwrap_or_default();
-                        let (direct_cidrs, tunnel_cidrs) =
-                            resolve_split_prefixes(&current_split, &resolved, &dns_list);
+                        let p_bind = tun.phys_uplink.as_ref().map(|p| DnsQueryBind {
+                            local_ip: p.local_v4.map(IpAddr::V4),
+                            if_index: Some(p.if_index),
+                        });
+                        let t_dns: Vec<Ipv4Addr> = tun
+                            .upstream_dns_ips
+                            .iter()
+                            .filter_map(|ip| match ip {
+                                IpAddr::V4(v4) => Some(*v4),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        let t_bind = Some(DnsQueryBind {
+                            local_ip: tun.tunnel_v4.map(IpAddr::V4),
+                            if_index: tun.tunnel_if_index,
+                        });
+                        let (direct_cidrs, tunnel_cidrs) = resolve_split_prefixes(
+                            &current_split,
+                            &resolved,
+                            &dns_list,
+                            p_bind,
+                            &t_dns,
+                            t_bind,
+                        );
                         apply_live_split_routes(
                             tun,
                             &current_split,
@@ -1479,8 +1532,30 @@ fn supervisor_loop(
                             .as_ref()
                             .map(|p| p.dns_v4.clone())
                             .unwrap_or_default();
-                        let (direct_cidrs, tunnel_cidrs) =
-                            resolve_split_prefixes(&current_split, &resolved, &dns_list);
+                        let p_bind = tun.phys_uplink.as_ref().map(|p| DnsQueryBind {
+                            local_ip: p.local_v4.map(IpAddr::V4),
+                            if_index: Some(p.if_index),
+                        });
+                        let t_dns: Vec<Ipv4Addr> = tun
+                            .upstream_dns_ips
+                            .iter()
+                            .filter_map(|ip| match ip {
+                                IpAddr::V4(v4) => Some(*v4),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        let t_bind = Some(DnsQueryBind {
+                            local_ip: tun.tunnel_v4.map(IpAddr::V4),
+                            if_index: tun.tunnel_if_index,
+                        });
+                        let (direct_cidrs, tunnel_cidrs) = resolve_split_prefixes(
+                            &current_split,
+                            &resolved,
+                            &dns_list,
+                            p_bind,
+                            &t_dns,
+                            t_bind,
+                        );
                         apply_live_split_routes(
                             tun,
                             &current_split,

@@ -28,7 +28,8 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+    ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
@@ -51,10 +52,15 @@ pub struct ClientIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSessionOwner {
+    pub session_id: u32,
+    pub user_sid: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationContext {
-    pub active_console_session_id: Option<u32>,
-    pub active_console_user_sid: Option<Vec<u8>>,
-    pub enforce_console_sid: bool,
+    pub active_sessions: Vec<ActiveSessionOwner>,
+    pub enforce_session_sid: bool,
 }
 
 unsafe fn sid_to_bytes(sid: PSID) -> Option<Vec<u8>> {
@@ -99,23 +105,55 @@ unsafe fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, String> {
 impl AuthorizationContext {
     pub fn live() -> Self {
         let running_as_system = is_running_as_local_system();
+        let mut active_sessions = Vec::new();
         unsafe {
-            let sess = WTSGetActiveConsoleSessionId();
-            let active_console_session_id = if sess == u32::MAX { None } else { Some(sess) };
-            let active_console_user_sid = active_console_session_id.and_then(|sid_num| {
-                let mut tok: HANDLE = std::ptr::null_mut();
-                if WTSQueryUserToken(sid_num, &mut tok) == 0 || tok.is_null() {
-                    return None;
+            let mut info_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info_ptr, &mut count)
+                != 0
+                && !info_ptr.is_null()
+            {
+                let entries = std::slice::from_raw_parts(info_ptr, count as usize);
+                for entry in entries {
+                    if entry.State == WTSActive {
+                        let mut tok: HANDLE = std::ptr::null_mut();
+                        let user_sid = if WTSQueryUserToken(entry.SessionId, &mut tok) != 0
+                            && !tok.is_null()
+                        {
+                            let sid = token_user_sid_bytes(tok).ok();
+                            CloseHandle(tok);
+                            sid
+                        } else {
+                            None
+                        };
+                        active_sessions.push(ActiveSessionOwner {
+                            session_id: entry.SessionId,
+                            user_sid,
+                        });
+                    }
                 }
-                let sid_bytes = token_user_sid_bytes(tok).ok();
-                CloseHandle(tok);
-                sid_bytes
-            });
-            Self {
-                active_console_session_id,
-                active_console_user_sid,
-                enforce_console_sid: running_as_system,
+                WTSFreeMemory(info_ptr as *mut c_void);
+            } else {
+                let sess = WTSGetActiveConsoleSessionId();
+                if sess != u32::MAX {
+                    let mut tok: HANDLE = std::ptr::null_mut();
+                    let user_sid = if WTSQueryUserToken(sess, &mut tok) != 0 && !tok.is_null() {
+                        let sid = token_user_sid_bytes(tok).ok();
+                        CloseHandle(tok);
+                        sid
+                    } else {
+                        None
+                    };
+                    active_sessions.push(ActiveSessionOwner {
+                        session_id: sess,
+                        user_sid,
+                    });
+                }
             }
+        }
+        Self {
+            active_sessions,
+            enforce_session_sid: running_as_system,
         }
     }
 }
@@ -152,20 +190,23 @@ pub fn authorize_request(
         return Ok(());
     }
 
-    let is_console_owner = match (ctx.active_console_session_id, &ctx.active_console_user_sid) {
-        (Some(active_sess), Some(console_sid)) => {
-            c.session_id == active_sess && !c.user_sid.is_empty() && c.user_sid == *console_sid
+    let is_active_session_owner = ctx.active_sessions.iter().any(|sess| {
+        if sess.session_id != c.session_id {
+            return false;
         }
-        (Some(active_sess), None) if !ctx.enforce_console_sid => c.session_id == active_sess,
-        _ => false,
-    };
+        match &sess.user_sid {
+            Some(owner_sid) => !c.user_sid.is_empty() && c.user_sid == *owner_sid,
+            None => !ctx.enforce_session_sid,
+        }
+    });
 
-    if is_console_owner {
+    if is_active_session_owner {
         Ok(())
     } else {
+        let active_ids: Vec<u32> = ctx.active_sessions.iter().map(|s| s.session_id).collect();
         Err(format!(
-            "Permission denied: state-changing command requires Administrator privileges or the active console session user (client session={}, active console session={:?}).",
-            c.session_id, ctx.active_console_session_id
+            "Permission denied: state-changing command requires Administrator privileges or an active interactive session owner (client session={}, active sessions={active_ids:?}).",
+            c.session_id
         ))
     }
 }
@@ -744,9 +785,11 @@ mod tests {
             user_sid: console_sid.clone(),
         };
         let ctx = AuthorizationContext {
-            active_console_session_id: Some(1),
-            active_console_user_sid: Some(console_sid),
-            enforce_console_sid: true,
+            active_sessions: vec![ActiveSessionOwner {
+                session_id: 1,
+                user_sid: Some(console_sid),
+            }],
+            enforce_session_sid: true,
         };
 
         let pong = dispatch_request_with_auth(IpcRequest::Ping, &sup, Some(&client), &ctx);
@@ -776,43 +819,53 @@ mod tests {
     }
 
     #[test]
-    fn state_changing_commands_enforce_admin_or_active_console_owner() {
+    fn state_changing_commands_enforce_admin_or_active_interactive_owner() {
         let sup = TunnelSupervisor::start();
-        let owner_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1];
-        let other_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0, 2];
+        let console_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1];
+        let rdp_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 2];
+        let other_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0, 3];
         let ctx = AuthorizationContext {
-            active_console_session_id: Some(1),
-            active_console_user_sid: Some(owner_sid.clone()),
-            enforce_console_sid: true,
+            // Session 1 = active console, Session 2 = active RDP; disconnected session 3 excluded.
+            active_sessions: vec![
+                ActiveSessionOwner {
+                    session_id: 1,
+                    user_sid: Some(console_sid.clone()),
+                },
+                ActiveSessionOwner {
+                    session_id: 2,
+                    user_sid: Some(rdp_sid.clone()),
+                },
+            ],
+            enforce_session_sid: true,
         };
 
-        // 1. Standard user in another session -> read-only ok, mutations denied.
-        let other_session_std = ClientIdentity {
+        // 1. Standard user in disconnected / inactive session (session 3) -> read-only ok, mutations denied.
+        let disconnected_std = ClientIdentity {
             pid: 5001,
-            session_id: 2,
+            session_id: 3,
             authenticated: true,
             is_admin: false,
-            user_sid: owner_sid.clone(),
+            user_sid: console_sid.clone(),
         };
         assert!(matches!(
-            dispatch_request_with_auth(IpcRequest::Ping, &sup, Some(&other_session_std), &ctx),
+            dispatch_request_with_auth(IpcRequest::Ping, &sup, Some(&disconnected_std), &ctx),
             IpcResponse::Pong { .. }
         ));
         assert!(matches!(
-            dispatch_request_with_auth(IpcRequest::GetStatus, &sup, Some(&other_session_std), &ctx),
+            dispatch_request_with_auth(IpcRequest::GetStatus, &sup, Some(&disconnected_std), &ctx),
             IpcResponse::Status(_)
         ));
         assert!(matches!(
             dispatch_request_with_auth(
                 IpcRequest::GetProtectionPolicy,
                 &sup,
-                Some(&other_session_std),
+                Some(&disconnected_std),
                 &ctx
             ),
             IpcResponse::ProtectionPolicy(_)
         ));
         assert!(matches!(
-            dispatch_request_with_auth(IpcRequest::GetLogs, &sup, Some(&other_session_std), &ctx),
+            dispatch_request_with_auth(IpcRequest::GetLogs, &sup, Some(&disconnected_std), &ctx),
             IpcResponse::Logs(_)
         ));
         for mutating in [
@@ -829,7 +882,7 @@ mod tests {
                 policy: Default::default(),
             },
         ] {
-            let r = dispatch_request_with_auth(mutating, &sup, Some(&other_session_std), &ctx);
+            let r = dispatch_request_with_auth(mutating, &sup, Some(&disconnected_std), &ctx);
             assert!(
                 matches!(
                     r,
@@ -838,11 +891,11 @@ mod tests {
                         ..
                     }
                 ),
-                "expected UnauthorizedClient for non-active session standard user, got {r:?}"
+                "expected UnauthorizedClient for disconnected/non-active session user, got {r:?}"
             );
         }
 
-        // 2. Different user SID even in session 1 -> mutation denied.
+        // 2. Different user SID in an active session (e.g. non-owner in session 1 or session 2) -> mutation denied.
         let wrong_user_same_session = ClientIdentity {
             pid: 5002,
             session_id: 1,
@@ -863,13 +916,13 @@ mod tests {
             }
         ));
 
-        // 3. Owner in active console session 1 (standard non-admin UI) -> allowed!
+        // 3. Console session owner (standard non-admin UI) -> allowed!
         let active_console_owner = ClientIdentity {
             pid: 5003,
             session_id: 1,
             authenticated: true,
             is_admin: false,
-            user_sid: owner_sid.clone(),
+            user_sid: console_sid.clone(),
         };
         assert!(authorize_request(
             &IpcRequest::SetKillSwitch {
@@ -880,23 +933,54 @@ mod tests {
         )
         .is_ok());
 
-        // 4. Elevated Administrator even in session 0/2 -> allowed!
+        // 4. Active RDP session owner (non-admin in WTSActive session 2 with matching SID) -> allowed!
+        let active_rdp_owner = ClientIdentity {
+            pid: 5005,
+            session_id: 2,
+            authenticated: true,
+            is_admin: false,
+            user_sid: rdp_sid.clone(),
+        };
+        assert!(authorize_request(
+            &IpcRequest::SetKillSwitch {
+                mode: honeyshield_shared::KillSwitchMode::Dynamic
+            },
+            Some(&active_rdp_owner),
+            &ctx
+        )
+        .is_ok());
+
+        // RDP user cannot impersonate ownership if client claims wrong session ID (session 1 != session 2).
+        let mismatched_sess_rdp = ClientIdentity {
+            pid: 5006,
+            session_id: 1,
+            authenticated: true,
+            is_admin: false,
+            user_sid: rdp_sid,
+        };
+        assert!(
+            authorize_request(&IpcRequest::Disconnect, Some(&mismatched_sess_rdp), &ctx).is_err()
+        );
+
+        // 5. Elevated Administrator even in Session 0 -> allowed!
         let remote_admin = ClientIdentity {
             pid: 5004,
             session_id: 0,
             authenticated: true,
             is_admin: true,
-            user_sid: owner_sid,
+            user_sid: console_sid,
         };
         assert!(
             authorize_request(&IpcRequest::EmergencyRestore, Some(&remote_admin), &ctx).is_ok()
         );
 
-        // 5. Strict LocalSystem mode with unknown console user SID rejects non-admin client.
+        // 6. Strict LocalSystem mode with unknown session user SID rejects non-admin client.
         let unknown_console_ctx = AuthorizationContext {
-            active_console_session_id: Some(1),
-            active_console_user_sid: None,
-            enforce_console_sid: true,
+            active_sessions: vec![ActiveSessionOwner {
+                session_id: 1,
+                user_sid: None,
+            }],
+            enforce_session_sid: true,
         };
         assert!(authorize_request(
             &IpcRequest::Disconnect,

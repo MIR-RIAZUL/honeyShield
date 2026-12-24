@@ -24,7 +24,7 @@ pub use dns_filter::{
 };
 pub use dns_probe::{
     build_dns_query_packet, list_active_adapter_dns, parse_dns_ip_answers, query_dns_udp,
-    AdapterDnsInfo,
+    query_dns_udp_at, AdapterDnsInfo, DnsQueryBind,
 };
 pub use icmp::{probe_icmp_host, probe_path_mtu, MtuProbeResult};
 pub use metrics::{

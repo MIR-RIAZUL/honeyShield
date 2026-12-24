@@ -3,7 +3,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use honeyshield_core::{
-    list_active_adapter_dns, probe_path_mtu, query_dns_udp, scrub_known_values, MtuProbeResult,
+    list_active_adapter_dns, probe_path_mtu, query_dns_udp, scrub_known_values, DnsQueryBind,
+    MtuProbeResult,
 };
 use honeyshield_shared::{
     ConnectionState, DiagnosticsSnapshot, IpcRequest, IpcResponse, KillSwitchMode,
@@ -116,11 +117,16 @@ pub fn run_full_leak_diagnostics() -> LeakDiagnosticsReport {
     let adapters = list_active_adapter_dns().unwrap_or_default();
     let mut tunnel_dns_list: Vec<String> = Vec::new();
     let mut physical_dns_ips: Vec<IpAddr> = Vec::new();
+    let mut physical_dns_targets: Vec<(IpAddr, DnsQueryBind)> = Vec::new();
     let mut physical_has_global_v6 = false;
     let mut dns_resolvers_seen: Vec<String> = Vec::new();
 
     for ad in &adapters {
         let is_hs = ad.friendly_name.eq_ignore_ascii_case("HoneyShield");
+        let bind = DnsQueryBind {
+            local_ip: ad.local_v4.map(IpAddr::V4),
+            if_index: (ad.if_index != 0).then_some(ad.if_index),
+        };
         for ip in &ad.dns_servers {
             let entry = format!("{}: {}", ad.friendly_name, ip);
             dns_resolvers_seen.push(entry);
@@ -128,6 +134,7 @@ pub fn run_full_leak_diagnostics() -> LeakDiagnosticsReport {
                 tunnel_dns_list.push(ip.to_string());
             } else {
                 physical_dns_ips.push(*ip);
+                physical_dns_targets.push((*ip, bind));
             }
         }
         if !is_hs && ad.has_global_ipv6 {
@@ -135,13 +142,14 @@ pub fn run_full_leak_diagnostics() -> LeakDiagnosticsReport {
         }
     }
 
-    // Kernel UDP port-53 leak check against physical adapter DNS resolver(s).
-    let physical_dns_blocked = if physical_dns_ips.is_empty() {
+    // Kernel UDP port-53 leak check against physical adapter DNS resolver(s), bound strictly
+    // to each physical adapter so public resolvers (e.g. 1.1.1.1) do not route via tunnel.
+    let physical_dns_blocked = if physical_dns_targets.is_empty() {
         None
     } else {
         let mut any_replied = false;
-        for &pip in physical_dns_ips.iter().take(2) {
-            if query_dns_udp(pip, "example.com", 650, false).is_ok() {
+        for &(pip, ref bind) in physical_dns_targets.iter().take(2) {
+            if query_dns_udp(pip, "example.com", 650, false, Some(bind)).is_ok() {
                 any_replied = true;
                 break;
             }

@@ -1,16 +1,16 @@
-# HoneyShield VPN (`v1.0.1`)
+# HoneyShield VPN (`v1.0.2`)
 
 HoneyShield VPN is a free, open-source WireGuard VPN client for Windows 10 and Windows 11 (x64). It runs a minimal-privilege Tauri desktop UI paired with a dedicated `LocalSystem` Windows service (`HoneyShieldService`) driving [WireGuardNT](https://git.zx2c4.com/wireguard-nt/) (`wireguard.dll`) directly and enforcing leak protection with native Windows Filtering Platform (WFP) rules.
 
-> **Release status (`v1.0.1`):** Personal-use offline Windows installer build. It is **not** submitted to or distributed via the Microsoft Store yet, and HoneyShield does **not** include built-in free VPN servers — you bring your own WireGuard `.conf` profile (from a self-hosted server or VPN provider).
+> **Release status (`v1.0.2`):** Personal-use offline Windows installer build. It is **not** submitted to or distributed via the Microsoft Store yet, and HoneyShield does **not** include built-in free VPN servers — you bring your own WireGuard `.conf` profile (from a self-hosted server or VPN provider).
 
 ---
 
 ## Install (Windows 10/11 x64)
 
-1. Download or build `HoneyShieldVPN-1.0.1-x64-Setup.exe` (located locally in `target\installer\HoneyShieldVPN-1.0.1-x64-Setup.exe` or downloadable from the GitHub Actions workflow artifact `HoneyShieldVPN-1.0.1-x64-Setup`).
-2. Double-click `HoneyShieldVPN-1.0.1-x64-Setup.exe` and accept the Windows UAC elevation prompt (one-time admin permission is required to install files under `C:\Program Files\HoneyShield VPN` and register `HoneyShieldService`).
-3. Keep **Launch HoneyShield VPN** checked on the finish screen. Once installed, standard non-admin desktop users can open the app, connect, disconnect, and run diagnostics without UAC prompts.
+1. Download the `HoneyShieldVPN-1.0.2-x64-Setup` artifact from the GitHub Actions CI run or build `target/installer/HoneyShieldVPN-1.0.2-x64-Setup.exe` locally via `scripts/build-installer.ps1`.
+2. Double-click `HoneyShieldVPN-1.0.2-x64-Setup.exe` and accept the Windows UAC elevation prompt (one-time admin permission is required to install files under `C:\Program Files\HoneyShield VPN` and register `HoneyShieldService`).
+3. Keep **Launch HoneyShield VPN** checked on the finish screen. Once installed, standard non-admin desktop users in the active local console or an active Remote Desktop (`WTSActive`) session can open the app, connect, disconnect, and adjust protection without UAC prompts; disconnected sessions and other users' non-admin accounts are denied state-changing IPC commands.
 
 ### Upgrading Over an Existing Install
 
@@ -50,20 +50,21 @@ This removes every HoneyShield WFP filter/sublayer/provider, resets kill switch 
 
 ---
 
-## Honest Limits (v1.0.1)
+## Honest Limits (v1.0.2)
 
 - **Bring-your-own WireGuard config:** No bundled VPN servers, no account system, and no paid/free server list.
 - **Per-app split tunneling on Windows:** Without a custom third-party NDIS/WFP callout kernel driver, Windows does not provide universal transparent socket redirection for arbitrary apps. HoneyShield therefore implements two honest mechanisms and documents both in-app:
   1. **Local SOCKS5 (`127.0.0.1:10808` direct / `10809` tunnel) + HTTP CONNECT (`127.0.0.1:10810` direct) proxies** for apps that support proxy configuration (browsers, CLI tools, Electron apps), and
   2. **Per-app WFP interface locks (`IncludeApps` / `ExcludeApps`)** plus **Kernel IP/CIDR/hostname split routes** (`route add` -> tunnel vs physical NIC gateway) for apps/services that cannot configure a proxy.
 - **WebRTC:** A desktop VPN client cannot disable WebRTC inside your browser; browser guidance and diagnostics checks are provided on **Diagnostics** and **Help**.
-- **Unsigned personal installer:** `HoneyShieldVPN-1.0.1-x64-Setup.exe` is built for personal desktop use without a paid Authenticode certificate, so Windows SmartScreen may show an "Unknown publisher" prompt on first run if downloaded over HTTP/browser.
+- **Unsigned personal installer:** `HoneyShieldVPN-1.0.2-x64-Setup.exe` is built for personal desktop use without a paid Authenticode certificate, so Windows SmartScreen may show an "Unknown publisher" prompt on first run if downloaded over HTTP/browser.
 
 ---
 
 ## Privacy & Security
 
 - **Local-only:** Zero telemetry, zero analytics SDKs, zero accounts, zero browsing history logs.
+- **IPC authorization:** Over `\\.\pipe\HoneyShieldService`, read-only queries (`Ping`, `GetStatus`, `Diagnostics`, `GetProtectionPolicy`, `GetLogs`, `GetSplitTunnelPolicy`, `GetDnsFilterState`, `TestDnsFilter`) are open to authenticated local users, while state-changing commands require Administrator privileges or ownership (`session_id` + matching `TOKEN_USER` SID) of an active (`WTSActive`) interactive Windows session (physical Console or active Remote Desktop).
 - See [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), [LICENSE](LICENSE), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
@@ -87,7 +88,7 @@ cargo test --workspace
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
 ```
 
-Outputs `target\installer\HoneyShieldVPN-1.0.1-x64-Setup.exe`.
+Outputs `target\installer\HoneyShieldVPN-1.0.2-x64-Setup.exe`.
 
 ---
 
@@ -107,3 +108,4 @@ Outputs `target\installer\HoneyShieldVPN-1.0.1-x64-Setup.exe`.
   - [QA-REPORT.md](docs/QA-REPORT.md)
   - [RELEASE-1.0.0.md](docs/RELEASE-1.0.0.md)
   - [RELEASE-1.0.1.md](docs/RELEASE-1.0.1.md)
+  - [RELEASE-1.0.2.md](docs/RELEASE-1.0.2.md)

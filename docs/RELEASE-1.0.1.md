@@ -37,4 +37,4 @@
 
 ## Install / Upgrade Steps (Owner)
 
-Run [HoneyShieldVPN-1.0.1-x64-Setup.exe](file:///d:/antigravity_project/honeyShield/target/installer/HoneyShieldVPN-1.0.1-x64-Setup.exe) (or download `HoneyShieldVPN-1.0.1-x64-Setup` from the GitHub Actions CI run). Installing over v1.0.0 stops the prior UI/service cleanly, preserves DPAPI configs in `%LOCALAPPDATA%\HoneyShield\profiles\`, and updates `HoneyShieldService` to `1.0.1`.
+Run `target/installer/HoneyShieldVPN-1.0.1-x64-Setup.exe` (built locally from source via `scripts/build-installer.ps1`) or download the `HoneyShieldVPN-1.0.1-x64-Setup` zip artifact from the GitHub Actions CI run. Installing over v1.0.0 stops the prior UI/service cleanly, preserves DPAPI configs in `%LOCALAPPDATA%\HoneyShield\profiles\`, and updates `HoneyShieldService` to `1.0.1`.

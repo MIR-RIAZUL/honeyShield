@@ -1,10 +1,21 @@
-# HoneyShield VPN v1.0.1 — Final QA Report
+# HoneyShield VPN v1.0.2 — Final QA Report
 
-**Target:** Personal-use Windows offline release (`1.0.1`, x64 — external audit security & bugfix release over `1.0.0`; no Microsoft Store submission).  
+**Target:** Personal-use Windows offline release (`1.0.2`, x64 — DNS hardening & active interactive session auth release over `1.0.1`; no Microsoft Store submission).  
 **Test workstation:** Windows 11 x64 (`26300`), wired physical NIC (`Ethernet`, `Realtek Gaming 2.5GbE Family Controller`).  
-**Latest verified installer binary:** `target\installer\HoneyShieldVPN-1.0.1-x64-Setup.exe` (`5,601,965` bytes, SHA256 `2DED73487BA533ABF577BAB6621FABAD22AB9ED910EDACCFC647B006363CC1E5`, built cleanly with NSIS `v3.13`, `0` warnings).  
-**Prior `v1.0.0` baseline installer binary:** `target\installer\HoneyShieldVPN-1.0.0-x64-Setup.exe` (`5,585,250` bytes, SHA256 `0C4F9AE72AC3AFFD18F1B4AD430D3DA5B576F997F078EA70BEAF46FC2C7D9AF6`).  
-**QA execution timestamps:** `v1.0.0` full QA `2026-12-23T23:10:25Z` (`05:10:26` – `05:11:30+06:00`); `v1.0.1` live audit-fix verification `2026-12-24T00:01:48Z` (`06:01:48` – `06:02:03+06:00`), all secrets and IPs redacted.
+**Latest verified installer binary:** `target/installer/HoneyShieldVPN-1.0.2-x64-Setup.exe` (`5,608,128` bytes, SHA256 `8988A5E74CB96A3B2A797882338084DD56850EB24350030FE83A4836B2E4F1B7`, built cleanly with NSIS `v3.13`, `0` warnings).  
+**Prior baseline installer binaries:** `v1.0.1` (`5,601,965` bytes, SHA256 `2DED73487BA533ABF577BAB6621FABAD22AB9ED910EDACCFC647B006363CC1E5`) and `v1.0.0` (`5,585,250` bytes, SHA256 `0C4F9AE72AC3AFFD18F1B4AD430D3DA5B576F997F078EA70BEAF46FC2C7D9AF6`).  
+**QA execution timestamps:** `v1.0.0` full QA `2026-12-23T23:10:25Z` (`05:10:26` – `05:11:30+06:00`); `v1.0.1` live verification `2026-12-24T00:01:48Z`; `v1.0.2` live verification `2026-12-24T00:26:17Z` (`06:26:17` – `06:26:36+06:00`), all secrets and IPs redacted.
+
+---
+
+## v1.0.2 Hardening & Session Auth Verification Matrix
+
+| Item | Fix & Evidence Summary | Verification |
+| --- | --- | --- |
+| **1. UDP DNS Spoofing Hardening** (`crates/honeyshield-core/src/dns_probe.rs`) | Generated per-query random TX ID via `getrandom::fill`, connected UDP socket (`sock.connect`) to queried server IP:port, validated QR=1, TX ID, and QNAME/QTYPE/QCLASS (`parse_dns_ip_answers_checked`), and ignored mismatched packets until deadline. | **PASS:** Unit tests `rejects_mismatched_question_in_checked_parse` + `ignores_spoofed_sender_mismatched_id_and_wrong_question_packets` verify spoofed third-party senders, wrong IDs, and wrong questions are rejected/skipped before accepting the authentic response. |
+| **2. Adapter-Bound UDP DNS Queries** (`dns_probe.rs`, `split_proxy.rs`, `tunnel_supervisor.rs`, `src-tauri/src/diagnostics.rs`) | Added `DnsQueryBind` (`local_ip` + `IP_UNICAST_IF` / `IPV6_UNICAST_IF`), extended `AdapterDnsInfo` (`if_index`, `local_v4`), and threaded explicit bindings through `split_proxy` (`DirectBypass` -> physical NIC, `TunnelBound` -> tunnel NIC), `tunnel_supervisor`, and `diagnostics.rs`. | **PASS:** Unit test `resolve_target_never_falls_back_to_system_dns` + live Windows check (`HoneyShieldVPN-1.0.2-x64-Setup.exe`) with **VPN + Dynamic Kill Switch ON**: when bypass locked (`allowBypassUnderKillSwitch=false`), `socks5h://127.0.0.1:10808` blocked (`curl=97`) while `socks5h://127.0.0.1:10809` returned VPN exit IP; when enabled (`true`), `socks5h://127.0.0.1:10808` resolved both `api.ipify.org` and `ifconfig.me` via physical DNS -> ISP IP while `socks5h://127.0.0.1:10809` simultaneously resolved both via tunnel DNS -> VPN IP. |
+| **3. Active Interactive Session IPC Auth** (`crates/honeyshield-service/src/ipc_server.rs`, `README.md`, `SECURITY.md`) | Replaced console-only ownership check with `WTSEnumerateSessionsW` (`WTSActive` state) + `WTSQueryUserToken`, allowing Admins OR owners (`session_id` + `TOKEN_USER` SID match) of any active Console or Remote Desktop (`WTSActive`) session while rejecting disconnected/cross-user clients. | **PASS:** Unit test `state_changing_commands_enforce_admin_or_active_interactive_owner` (covers Console, active RDP, session mismatch, disconnected session, wrong SID, and Admin); live check verified `console_std_allowed=True` and Session `0` `LOCAL SERVICE` rejected (`UnauthorizedClient`). |
+| **4. Clean Public Doc Paths** (`docs/RELEASE-1.0.1.md`, `docs/RELEASE-1.0.2.md`, `README.md`, `docs/QA-REPORT.md`) | Removed developer workstation absolute paths / `file:///` links across public docs in favor of repo-relative paths and GitHub Actions artifacts. | **PASS:** Repository scan confirms zero machine-local `file:///` or workstation path references in tracked docs/code. |
 
 ---
 
@@ -52,14 +63,14 @@
 
 ---
 
-## Code, Lint, & Security Verification (`v1.0.1`)
+## Code, Lint, & Security Verification (`v1.0.2`)
 
 - **npm vulnerability audit (`npm audit`):** `0` vulnerabilities (down from `5`).
 - **Frontend typecheck & build:** `npm run typecheck` (`0` errors), `npm run build` (`vite build` succeeded cleanly with `0` chunk-size warnings; entry `312.76 kB`, largest lazy chunk `155.12 kB`).
 - **Frontend unit tests:** `npm test` — `12/12` tests passed (`src/test/app.test.tsx`).
 - **Rust formatting & clippy:** `cargo fmt --all -- --check` passed; `cargo clippy --workspace --all-targets -- -D warnings` passed with `0` warnings.
-- **Rust test suite (`cargo test --workspace`):** `37/37` tests passed (`18` `honeyshield_core`, `11` `honeyshield_service`, `6` `honeyshield_shared`, `2` `honeyshield_ui`).
-- **Secret / IP / config hygiene scan:** `0` `.conf`, `.dpapi`, or `.env` files, `0` real private keys, and `0` real home or VPN exit IPs found in repository files.
+- **Rust test suite (`cargo test --workspace`):** `39/39` tests passed (`20` `honeyshield_core`, `11` `honeyshield_service`, `6` `honeyshield_shared`, `2` `honeyshield_ui`).
+- **Secret / IP / config / local-path hygiene scan:** `0` `.conf`, `.dpapi`, or `.env` files, `0` real private keys, `0` real home or VPN exit IPs, and `0` local workstation paths found in repository files.
 
 ---
 

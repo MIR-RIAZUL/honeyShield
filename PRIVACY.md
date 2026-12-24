@@ -5,7 +5,7 @@ HoneyShield VPN is built on a strict **local-only** privacy model.
 ## What HoneyShield Does NOT Collect
 - **No accounts or sign-ins:** HoneyShield has no user registration, login, or subscription server.
 - **No analytics or telemetry SDKs:** The application contains zero crash-reporting trackers, usage telemetry, advertising SDKs, or external analytics endpoints.
-- **No remote update pings or background updaters:** HoneyShield v1.0.1 ships as a self-contained offline personal-use release with zero update checks, and all fonts/UI assets are self-hosted inside the application bundle.
+- **No remote update pings or background updaters:** HoneyShield v1.0.2 ships as a self-contained offline personal-use release with zero update checks, and all fonts/UI assets are self-hosted inside the application bundle.
 
 ## Local Data Handling
 - **Preferences (UI theme, text scale, reduced-motion, tray, auto-connect):** Stored locally on your device.

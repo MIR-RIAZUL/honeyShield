@@ -6,7 +6,7 @@ use std::sync::{Arc, Once, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use honeyshield_core::query_dns_udp;
+use honeyshield_core::{query_dns_udp, DnsQueryBind};
 use windows_sys::Win32::Networking::WinSock::{
     bind as wsa_bind, closesocket, connect as wsa_connect, setsockopt, socket as wsa_socket,
     WSAStartup, AF_INET, INVALID_SOCKET, IPPROTO_IP, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN,
@@ -227,6 +227,19 @@ fn start_listener(
     })
 }
 
+fn dns_bind_for_role(role: ProxyRole, ctx: &SplitProxyContext) -> DnsQueryBind {
+    match role {
+        ProxyRole::DirectBypass => DnsQueryBind {
+            local_ip: ctx.phys_v4.map(IpAddr::V4),
+            if_index: ctx.phys_if_index,
+        },
+        ProxyRole::TunnelBound => DnsQueryBind {
+            local_ip: ctx.tunnel_v4.map(IpAddr::V4),
+            if_index: ctx.tunnel_if_index,
+        },
+    }
+}
+
 fn resolve_target_v4_with<F>(
     host: &str,
     port: u16,
@@ -235,7 +248,7 @@ fn resolve_target_v4_with<F>(
     mut query_dns: F,
 ) -> Result<SocketAddrV4, String>
 where
-    F: FnMut(IpAddr, &str) -> Result<Vec<IpAddr>, String>,
+    F: FnMut(IpAddr, &str, &DnsQueryBind) -> Result<Vec<IpAddr>, String>,
 {
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
         return Ok(SocketAddrV4::new(v4, port));
@@ -251,9 +264,10 @@ where
         ));
     }
 
+    let bind = dns_bind_for_role(role, ctx);
     let mut last_err: Option<String> = None;
     for &dns_ip in servers {
-        match query_dns(IpAddr::V4(dns_ip), host) {
+        match query_dns(IpAddr::V4(dns_ip), host, &bind) {
             Ok(ips) => {
                 if let Some(IpAddr::V4(v4)) = ips.into_iter().find(|ip| ip.is_ipv4()) {
                     return Ok(SocketAddrV4::new(v4, port));
@@ -278,8 +292,8 @@ fn resolve_target_v4(
     role: ProxyRole,
     ctx: &SplitProxyContext,
 ) -> Result<SocketAddrV4, String> {
-    resolve_target_v4_with(host, port, role, ctx, |dns_ip, qhost| {
-        query_dns_udp(dns_ip, qhost, 1200, false)
+    resolve_target_v4_with(host, port, role, ctx, |dns_ip, qhost, bind| {
+        query_dns_udp(dns_ip, qhost, 1200, false, Some(bind))
     })
 }
 
@@ -543,7 +557,11 @@ mod tests {
     #[test]
     fn resolve_target_never_falls_back_to_system_dns() {
         let tunnel_ctx = SplitProxyContext {
+            tunnel_if_index: Some(55),
+            tunnel_v4: Some(Ipv4Addr::new(10, 2, 0, 2)),
             tunnel_dns: vec![Ipv4Addr::new(10, 2, 0, 1)],
+            phys_if_index: Some(2),
+            phys_v4: Some(Ipv4Addr::new(192, 168, 0, 101)),
             phys_dns: vec![Ipv4Addr::new(192, 168, 0, 1)],
             ..Default::default()
         };
@@ -554,41 +572,59 @@ mod tests {
             443,
             ProxyRole::TunnelBound,
             &tunnel_ctx,
-            |_, _| panic!("should not query DNS for literal IPv4"),
+            |_, _, _| panic!("should not query DNS for literal IPv4"),
         )
         .expect("literal passes");
         assert_eq!(lit, SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 443));
 
-        // TunnelBound queries ONLY tunnel_dns and fails cleanly on error (even for "localhost"!).
+        // TunnelBound binds strictly to tunnel_v4 + tunnel_if_index and never falls back to system DNS.
         let mut queried = Vec::new();
         let err_tun = resolve_target_v4_with(
             "localhost",
             80,
             ProxyRole::TunnelBound,
             &tunnel_ctx,
-            |dns, _| {
-                queried.push(dns);
+            |dns, _, bind| {
+                queried.push((dns, *bind));
                 Err("timeout".into())
             },
         )
         .unwrap_err();
-        assert_eq!(queried, vec![IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))]);
+        assert_eq!(
+            queried,
+            vec![(
+                IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
+                DnsQueryBind {
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))),
+                    if_index: Some(55),
+                }
+            )]
+        );
         assert!(err_tun.contains("refusing system DNS fallback"));
 
-        // DirectBypass queries ONLY phys_dns and never tries tunnel_dns or system DNS.
+        // DirectBypass binds strictly to phys_v4 + phys_if_index and never queries tunnel_dns.
         queried.clear();
         let err_dir = resolve_target_v4_with(
             "localhost",
             443,
             ProxyRole::DirectBypass,
             &tunnel_ctx,
-            |dns, _| {
-                queried.push(dns);
+            |dns, _, bind| {
+                queried.push((dns, *bind));
                 Err("unreachable".into())
             },
         )
         .unwrap_err();
-        assert_eq!(queried, vec![IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1))]);
+        assert_eq!(
+            queried,
+            vec![(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
+                DnsQueryBind {
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 101))),
+                    if_index: Some(2),
+                }
+            )]
+        );
         assert!(err_dir.contains("refusing system DNS fallback"));
 
         // Empty DNS server list rejects immediately without system DNS fallback.
@@ -598,7 +634,7 @@ mod tests {
             80,
             ProxyRole::TunnelBound,
             &empty_ctx,
-            |_, _| Ok(vec![])
+            |_, _, _| Ok(vec![])
         )
         .is_err());
     }

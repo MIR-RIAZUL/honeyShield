@@ -6,7 +6,7 @@
 Unicode True
 
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "1.0.1"
+  !define PRODUCT_VERSION "1.0.2"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\release"

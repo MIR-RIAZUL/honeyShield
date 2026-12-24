@@ -282,7 +282,7 @@ export const en = {
     openServersBtn: 'Edit Profile MTU / Keepalive',
     updatesTitle: 'Application Updates',
     updatesBody:
-      'HoneyShield VPN v1.0.1 contains no background self-updater, external downloaders, or silent binary fetches. Upgrade manually by running a newer release installer.',
+      'HoneyShield VPN v1.0.2 contains no background self-updater, external downloaders, or silent binary fetches. Upgrade manually by running a newer release installer.',
     dataClearTitle: 'Local Data & Cleanup Controls',
     dataClearDesc:
       'All preferences, statistics, logs, and encrypted configs live strictly on this PC. You can clear each category cleanly at any time.',
@@ -388,7 +388,7 @@ export const en = {
     tamperCheckBtn: 'Verify Stored Config Integrity',
     aboutVersionTitle: 'Application & Distribution',
     aboutVersionBody:
-      'HoneyShield VPN v1.0.1 (Open-source Windows WireGuardNT client, MIT License). Personal-use offline installer build; zero silent self-updaters or background downloaders.',
+      'HoneyShield VPN v1.0.2 (Open-source Windows WireGuardNT client, MIT License). Personal-use offline installer build; zero silent self-updaters or background downloaders.',
     aboutTrademarkTitle: 'WireGuard® & Third-Party Licenses',
     aboutTrademarkBody:
       '"WireGuard" and the "WireGuard" logo are registered trademarks of Jason A. Donenfeld (wireguard.com). HoneyShield VPN is an independent open-source project and is not affiliated with or endorsed by WireGuard LLC. Prebuilt wireguard.dll is used unmodified under WireGuard LLC’s Prebuilt Binaries License.',

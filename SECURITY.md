@@ -6,7 +6,8 @@ HoneyShield VPN separates an **unprivileged user-session UI** (`honeyshield-ui` 
 1. **Named Pipe IPC (`\\.\pipe\HoneyShieldService`):**
    - Created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` (blocks remote SMB connections).
    - Explicit DACL granting `GENERIC_ALL` to `LocalSystem` and `Built-in Administrators`, and read/write-only rights to authenticated local users while explicitly denying `FILE_CREATE_PIPE_INSTANCE` to prevent pipe-squatting.
-   - Server validates client PID/session and impersonates the client token to verify a local authenticated identity before dispatching any command.
+   - Server validates client PID/session (`GetNamedPipeClientProcessId` + `ProcessIdToSessionId`) and impersonates the client token to extract `TOKEN_USER` SID and `WinBuiltinAdministratorsSid` membership.
+   - **Per-command authorization:** Read-only commands (`Ping`, `GetStatus`, `Diagnostics`, `GetProtectionPolicy`, `GetLogs`, `GetSplitTunnelPolicy`, `GetDnsFilterState`, `TestDnsFilter`) are permitted for any non-anonymous authenticated local user. State-changing commands (`Connect`, `Disconnect`, `SetKillSwitch`, `SetProtectionPolicy`, `EmergencyRestore`, `ClearLogs`, `SetSplitTunnelPolicy`, `SetDnsFilterPolicy`, `UploadDnsBlocklistChunk`, `ClearDnsFilterLog`, `ResetDnsFilterStats`, `ResetDnsFailOpen`) require either `Built-in Administrators` membership **or** ownership (`session_id` + matching `TOKEN_USER` SID) of a currently `WTSActive` interactive Windows session (physical Console or active Remote Desktop session). Disconnected sessions, non-interactive services, and mismatched user SIDs are rejected with `UnauthorizedClient`.
 2. **Whitelisted Command Surface:**
    - Only strictly typed, schema-validated commands (`IpcRequest` with `#[serde(deny_unknown_fields)]`) are accepted. Arbitrary shell or command execution does not exist.
 3. **Secret Hygiene:**
