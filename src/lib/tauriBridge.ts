@@ -68,7 +68,7 @@ export async function probeService(
     error: 'Browser preview mode (Tauri desktop IPC requires running under Windows Tauri host).',
     os: 'windows',
     arch: 'x86_64',
-    appVersion: '1.0.0',
+    appVersion: '1.0.1',
   };
 }
 
@@ -588,6 +588,7 @@ export const EMPTY_DNS_FILTER_STATE: DnsFilterSnapshot = {
   },
   failOpenActive: false,
   failOpenReason: null,
+  bindError: null,
   listenerAddr: null,
   loadedRuleCount: 0,
   recentBlocked: [],

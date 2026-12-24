@@ -467,6 +467,7 @@ export interface DnsFilterSnapshot {
   stats: DnsCategoryCounts;
   failOpenActive: boolean;
   failOpenReason: string | null;
+  bindError?: string | null;
   listenerAddr: string | null;
   loadedRuleCount: number;
   recentBlocked: BlockedDnsEvent[];

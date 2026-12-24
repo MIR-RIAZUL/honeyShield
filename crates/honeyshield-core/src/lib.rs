@@ -39,9 +39,9 @@ pub use redact::{
 };
 pub use scoring::{rank_smart_connect, score_candidate, SmartConnectCandidate, SmartConnectScore};
 pub use split_tunnel::{
-    apply_game_split_preset, classify_route_target, detect_split_conflicts,
-    discover_installed_apps, InstalledAppInfo, RouteTargetKind, SplitConflictWarning,
-    SplitTunnelStore,
+    apply_game_split_preset, apply_game_split_preset_with_apps, classify_route_target,
+    detect_split_conflicts, discover_installed_apps, InstalledAppInfo, RouteTargetKind,
+    SplitConflictWarning, SplitTunnelStore,
 };
 pub use stats::{
     export_usage_csv, LatencySample, StabilityEvent, StabilityEventKind, UsageStatsSnapshot,

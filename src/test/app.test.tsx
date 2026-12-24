@@ -1,12 +1,13 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
+import { ProtectionScreen } from '../screens/ProtectionScreen';
 import { ServersScreen } from '../screens/ServersScreen';
 import { StatisticsScreen } from '../screens/StatisticsScreen';
 import { en } from '../i18n/en';
 import { formatConfigError } from '../i18n/errors';
 import { formatElapsedSeconds } from '../lib/formatters';
-import { EMPTY_USAGE_STATS } from '../lib/tauriBridge';
+import { EMPTY_DNS_FILTER_STATE, EMPTY_USAGE_STATS } from '../lib/tauriBridge';
 import type { ProfileMetadata } from '../types/ipc';
 
 function collectStrings(obj: Record<string, unknown>, prefix = ''): [string, string][] {
@@ -73,25 +74,25 @@ describe('HoneyShield App Prompt 7 UI', () => {
     fireEvent.click(
       within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }),
     );
-    expect(screen.getByRole('heading', { name: en.servers.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.servers.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.statistics) }));
-    expect(screen.getByRole('heading', { name: en.statistics.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.statistics.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.protection) }));
-    expect(screen.getByRole('heading', { name: en.protection.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.protection.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.settings) }));
-    expect(screen.getByRole('heading', { name: en.settings.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.settings.title })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: new RegExp(en.nav.diagnostics) }));
-    expect(screen.getByRole('heading', { name: en.diagnostics.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.diagnostics.title })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: '7', ctrlKey: true });
-    expect(screen.getByRole('heading', { name: en.help.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.help.title })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: '9', ctrlKey: true });
-    expect(screen.getByRole('heading', { name: en.trust.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.trust.title })).toBeInTheDocument();
   });
 
   it('switches theme, text scale (100/115/130%), and reduced motion', async () => {
@@ -105,6 +106,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
         name: new RegExp(en.nav.settings),
       }),
     );
+    expect(await screen.findByRole('heading', { name: en.settings.title })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: en.settings.themeDark }));
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
 
@@ -125,7 +127,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
     });
 
     fireEvent.keyDown(window, { key: '9', ctrlKey: true });
-    expect(screen.getByText(en.trust.privacyZeroItems)).toBeInTheDocument();
+    expect(await screen.findByText(en.trust.privacyZeroItems)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: en.trust.tabSecurity }));
     expect(screen.getByText(en.trust.securityLimitsItems)).toBeInTheDocument();
@@ -145,7 +147,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
     fireEvent.click(
       within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(en.nav.servers) }),
     );
-    fireEvent.click(screen.getByRole('tab', { name: en.servers.tabPaste }));
+    fireEvent.click(await screen.findByRole('tab', { name: en.servers.tabPaste }));
     fireEvent.click(screen.getByRole('button', { name: en.servers.sampleValidBtn }));
     await waitFor(() => {
       expect(screen.getByText('[redacted]:51820')).toBeInTheDocument();
@@ -171,7 +173,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
         name: new RegExp(en.nav.protection),
       }),
     );
-    expect(screen.getByRole('button', { name: en.protection.modeStrict })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: en.protection.modeStrict })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: en.protection.emergencyBtn })).toBeInTheDocument();
     expect(screen.getByText(en.protection.presetEverydayTitle)).toBeInTheDocument();
 
@@ -186,7 +188,7 @@ describe('HoneyShield App Prompt 7 UI', () => {
         name: new RegExp(en.nav.diagnostics),
       }),
     );
-    fireEvent.click(screen.getByRole('button', { name: en.diagnostics.runLeakBtn }));
+    fireEvent.click(await screen.findByRole('button', { name: en.diagnostics.runLeakBtn }));
     await waitFor(() => {
       expect(screen.getByText(en.diagnostics.checkWebRtc)).toBeInTheDocument();
     });
@@ -333,13 +335,64 @@ describe('HoneyShield App Prompt 7 UI', () => {
     });
 
     fireEvent.keyDown(window, { key: '8', ctrlKey: true });
-    expect(screen.getByRole('heading', { name: en.split.title })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.split.title })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: en.split.gamePresetBtn })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: '7', ctrlKey: true });
-    expect(screen.getByRole('heading', { name: en.help.selfHostTitle })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: en.help.selfHostTitle })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: en.help.leakGuideTitle })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: en.help.webrtcGuideTitle })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: en.help.bankingTitle })).toBeInTheDocument();
+  });
+
+  it('surfaces explicit DNS filter bind failure alert separately from normal fail-open', () => {
+    render(
+      <ProtectionScreen
+        probe={null}
+        policy={{
+          killSwitch: 'off',
+          allowLan: false,
+          dnsMode: 'from_config',
+          customDns: [],
+          dohTemplate: null,
+          dotHostname: null,
+          ipv6Mode: 'tunnel_or_block',
+        }}
+        onApplyPolicy={async () => {}}
+        onApplyPreset={async () => {}}
+        onEmergencyRestore={async () => null}
+        policyBusy={false}
+        policyError={null}
+        policySuccess={null}
+        restoreReport={null}
+        wifiStatus={null}
+        wifiPolicy={{
+          trustedSsids: [],
+          autoConnectUnknown: false,
+          autoConnectUnsecured: false,
+          warnUnsecured: true,
+          notifyNetworkChanges: false,
+        }}
+        onUpdateWifiPolicy={async () => {}}
+        onTrustWifiSsid={async () => {}}
+        onRemoveTrustedSsid={async () => {}}
+        dnsFilterState={{
+          ...EMPTY_DNS_FILTER_STATE,
+          failOpenActive: true,
+          failOpenReason: 'DNS filter could not bind 127.0.0.53:53: Address already in use.',
+          bindError: 'DNS filter could not bind 127.0.0.53:53: Address already in use.',
+        }}
+        onUpdateDnsFilterPolicy={async () => {}}
+        onRefreshDnsFeeds={async () => {}}
+        onImportBlocklistSource={async () => {}}
+        onClearDnsFilterLog={async () => {}}
+        onResetDnsFilterStats={async () => {}}
+        onResetDnsFailOpen={async () => {}}
+      />,
+    );
+
+    expect(screen.getByText(en.dnsFilter.statusBindFailed)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Address already in use');
+    expect(screen.getByRole('button', { name: en.dnsFilter.rebindBtn })).toBeInTheDocument();
   });
 });

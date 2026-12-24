@@ -558,27 +558,54 @@ export function ProtectionScreen({
           </h2>
           <StatusPill
             tone={
-              dnsFilterState.failOpenActive
-                ? 'warn'
-                : df.enabled && !df.paused
-                  ? 'safe'
-                  : 'neutral'
+              dnsFilterState.bindError
+                ? 'danger'
+                : dnsFilterState.failOpenActive
+                  ? 'warn'
+                  : df.enabled && !df.paused
+                    ? 'safe'
+                    : 'neutral'
             }
             label={
-              dnsFilterState.failOpenActive
-                ? t.dnsFilter.statusFailOpen
-                : !df.enabled
-                  ? t.dnsFilter.statusOff
-                  : df.paused
-                    ? t.dnsFilter.statusPaused
-                    : `${t.dnsFilter.statusActive} (${dnsFilterState.loadedRuleCount} rules)`
+              dnsFilterState.bindError
+                ? t.dnsFilter.statusBindFailed
+                : dnsFilterState.failOpenActive
+                  ? t.dnsFilter.statusFailOpen
+                  : !df.enabled
+                    ? t.dnsFilter.statusOff
+                    : df.paused
+                      ? t.dnsFilter.statusPaused
+                      : `${t.dnsFilter.statusActive} (${dnsFilterState.loadedRuleCount} rules)`
             }
           />
         </div>
 
         <p className="muted-text">{t.dnsFilter.subtitle}</p>
 
-        {dnsFilterState.failOpenActive && dnsFilterState.failOpenReason && (
+        {dnsFilterState.bindError && (
+          <div className="alert-error stack-md" role="alert">
+            <span>{dnsFilterState.bindError}</span>
+            <div>
+              <button
+                type="button"
+                className="btn"
+                disabled={!tauri || dnsBusy}
+                onClick={async () => {
+                  setDnsBusy(true);
+                  try {
+                    await onResetDnsFailOpen();
+                  } finally {
+                    setDnsBusy(false);
+                  }
+                }}
+              >
+                {t.dnsFilter.rebindBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!dnsFilterState.bindError && dnsFilterState.failOpenActive && dnsFilterState.failOpenReason && (
           <div className="warning-box stack-md" role="alert">
             <span>{dnsFilterState.failOpenReason}</span>
             <div>

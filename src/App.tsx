@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getDictionary } from './i18n';
 import {
@@ -64,19 +64,36 @@ import { OnboardingBanner } from './components/OnboardingBanner';
 import { SCREEN_ORDER, Sidebar, type ScreenId } from './components/Sidebar';
 import { StatusPill } from './components/StatusPill';
 import { DashboardScreen } from './screens/DashboardScreen';
-import { ServersScreen } from './screens/ServersScreen';
-import { StatisticsScreen } from './screens/StatisticsScreen';
-import { ProtectionScreen } from './screens/ProtectionScreen';
-import { SplitTunnelScreen } from './screens/SplitTunnelScreen';
-import {
-  SettingsScreen,
-  type MotionPreference,
-  type TextScalePreference,
-  type ThemePreference,
+import type {
+  MotionPreference,
+  TextScalePreference,
+  ThemePreference,
 } from './screens/SettingsScreen';
-import { DiagnosticsScreen } from './screens/DiagnosticsScreen';
-import { HelpScreen } from './screens/HelpScreen';
-import { TrustScreen } from './screens/TrustScreen';
+
+const ServersScreen = lazy(() =>
+  import('./screens/ServersScreen').then((m) => ({ default: m.ServersScreen })),
+);
+const StatisticsScreen = lazy(() =>
+  import('./screens/StatisticsScreen').then((m) => ({ default: m.StatisticsScreen })),
+);
+const ProtectionScreen = lazy(() =>
+  import('./screens/ProtectionScreen').then((m) => ({ default: m.ProtectionScreen })),
+);
+const SplitTunnelScreen = lazy(() =>
+  import('./screens/SplitTunnelScreen').then((m) => ({ default: m.SplitTunnelScreen })),
+);
+const SettingsScreen = lazy(() =>
+  import('./screens/SettingsScreen').then((m) => ({ default: m.SettingsScreen })),
+);
+const DiagnosticsScreen = lazy(() =>
+  import('./screens/DiagnosticsScreen').then((m) => ({ default: m.DiagnosticsScreen })),
+);
+const HelpScreen = lazy(() =>
+  import('./screens/HelpScreen').then((m) => ({ default: m.HelpScreen })),
+);
+const TrustScreen = lazy(() =>
+  import('./screens/TrustScreen').then((m) => ({ default: m.TrustScreen })),
+);
 
 function readInitialQueryParam(key: string): string | null {
   if (typeof window === 'undefined') return null;
@@ -868,110 +885,112 @@ export function App() {
                 onEmergencyRestore={() => void handleEmergencyRestore()}
               />
             )}
-            {screen === 'servers' && (
-              <ServersScreen
-                profiles={profiles}
-                selectedProfileId={selectedProfileId}
-                serviceReachable={probe?.serviceReachable ?? false}
-                isConnected={isConnectedOrBusy}
-                onProfilesChanged={refreshProfiles}
-                onConnectProfile={(id) => void handleConnect(id)}
-                onSmartConnect={() => void handleSmartConnect()}
-                smartScores={smartScores}
-              />
-            )}
-            {screen === 'statistics' && (
-              <StatisticsScreen
-                probe={probe}
-                samples={samples}
-                usageStats={usageStats}
-                nowUnix={nowUnix}
-                onResetStats={handleResetStats}
-              />
-            )}
-            {screen === 'protection' && (
-              <ProtectionScreen
-                probe={probe}
-                policy={policy}
-                onApplyPolicy={handleApplyPolicy}
-                onApplyPreset={handleApplyPreset}
-                onEmergencyRestore={handleEmergencyRestore}
-                policyBusy={policyBusy}
-                policyError={policyError}
-                policySuccess={policySuccess}
-                restoreReport={restoreReport}
-                wifiStatus={wifiStatus}
-                wifiPolicy={wifiPolicy}
-                onUpdateWifiPolicy={handleUpdateWifiPolicy}
-                onTrustWifiSsid={handleTrustWifiSsid}
-                onRemoveTrustedSsid={handleRemoveTrustedSsid}
-                dnsFilterState={dnsFilterState}
-                onUpdateDnsFilterPolicy={handleUpdateDnsFilterPolicy}
-                onRefreshDnsFeeds={handleRefreshDnsFeeds}
-                onImportBlocklistSource={handleImportBlocklistSource}
-                onClearDnsFilterLog={handleClearDnsFilterLog}
-                onResetDnsFilterStats={handleResetDnsFilterStats}
-                onResetDnsFailOpen={handleResetDnsFailOpen}
-              />
-            )}
-            {screen === 'split' && (
-              <SplitTunnelScreen
-                probe={probe}
-                protectionPolicy={policy}
-                splitPolicy={splitPolicy}
-                onApplySplitPolicy={handleApplySplitPolicy}
-                onSplitPolicyStateSync={setSplitPolicyState}
-                splitBusy={splitBusy}
-                splitError={splitError}
-                splitSuccess={splitSuccess}
-              />
-            )}
-            {screen === 'settings' && (
-              <SettingsScreen
-                theme={theme}
-                onChangeTheme={setTheme}
-                textScale={textScale}
-                onChangeTextScale={setTextScale}
-                motion={motion}
-                onChangeMotion={setMotion}
-                launchAtLogin={launchAtLogin}
-                onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
-                autoConnectLaunch={autoConnectLaunch}
-                onToggleAutoConnectLaunch={handleToggleAutoConnectLaunch}
-                minimizeToTray={minimizeToTray}
-                onToggleMinimizeToTray={handleToggleMinimizeToTray}
-                desktopNotifications={desktopNotifications}
-                onToggleNotifications={handleToggleNotifications}
-                protectionPolicy={policy}
-                wifiPolicy={wifiPolicy}
-                onNavigateProtection={() => setScreen('protection')}
-                onNavigateServers={() => setScreen('servers')}
-                onClearStats={handleResetStats}
-                onClearLogs={handleClearAllLogs}
-                onDeleteAllConfigs={handleDeleteAllConfigs}
-                runtimeMetrics={runtimeMetrics}
-              />
-            )}
-            {screen === 'diagnostics' && (
-              <DiagnosticsScreen
-                probe={probe}
-                probing={probing}
-                onRefresh={() => void refreshProbe()}
-                onStartService={() => void handleStartService()}
-                startingService={startingService}
-                onEmergencyRestore={handleEmergencyRestore}
-              />
-            )}
-            {screen === 'help' && (
-              <HelpScreen
-                onReopenOnboarding={() => {
-                  localStorage.removeItem('hs_onboarding_done');
-                  setShowOnboarding(true);
-                  setScreen('dashboard');
-                }}
-              />
-            )}
-            {screen === 'trust' && <TrustScreen probe={probe} />}
+            <Suspense fallback={<div className="surface-card muted-text">Loading view…</div>}>
+              {screen === 'servers' && (
+                <ServersScreen
+                  profiles={profiles}
+                  selectedProfileId={selectedProfileId}
+                  serviceReachable={probe?.serviceReachable ?? false}
+                  isConnected={isConnectedOrBusy}
+                  onProfilesChanged={refreshProfiles}
+                  onConnectProfile={(id) => void handleConnect(id)}
+                  onSmartConnect={() => void handleSmartConnect()}
+                  smartScores={smartScores}
+                />
+              )}
+              {screen === 'statistics' && (
+                <StatisticsScreen
+                  probe={probe}
+                  samples={samples}
+                  usageStats={usageStats}
+                  nowUnix={nowUnix}
+                  onResetStats={handleResetStats}
+                />
+              )}
+              {screen === 'protection' && (
+                <ProtectionScreen
+                  probe={probe}
+                  policy={policy}
+                  onApplyPolicy={handleApplyPolicy}
+                  onApplyPreset={handleApplyPreset}
+                  onEmergencyRestore={handleEmergencyRestore}
+                  policyBusy={policyBusy}
+                  policyError={policyError}
+                  policySuccess={policySuccess}
+                  restoreReport={restoreReport}
+                  wifiStatus={wifiStatus}
+                  wifiPolicy={wifiPolicy}
+                  onUpdateWifiPolicy={handleUpdateWifiPolicy}
+                  onTrustWifiSsid={handleTrustWifiSsid}
+                  onRemoveTrustedSsid={handleRemoveTrustedSsid}
+                  dnsFilterState={dnsFilterState}
+                  onUpdateDnsFilterPolicy={handleUpdateDnsFilterPolicy}
+                  onRefreshDnsFeeds={handleRefreshDnsFeeds}
+                  onImportBlocklistSource={handleImportBlocklistSource}
+                  onClearDnsFilterLog={handleClearDnsFilterLog}
+                  onResetDnsFilterStats={handleResetDnsFilterStats}
+                  onResetDnsFailOpen={handleResetDnsFailOpen}
+                />
+              )}
+              {screen === 'split' && (
+                <SplitTunnelScreen
+                  probe={probe}
+                  protectionPolicy={policy}
+                  splitPolicy={splitPolicy}
+                  onApplySplitPolicy={handleApplySplitPolicy}
+                  onSplitPolicyStateSync={setSplitPolicyState}
+                  splitBusy={splitBusy}
+                  splitError={splitError}
+                  splitSuccess={splitSuccess}
+                />
+              )}
+              {screen === 'settings' && (
+                <SettingsScreen
+                  theme={theme}
+                  onChangeTheme={setTheme}
+                  textScale={textScale}
+                  onChangeTextScale={setTextScale}
+                  motion={motion}
+                  onChangeMotion={setMotion}
+                  launchAtLogin={launchAtLogin}
+                  onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                  autoConnectLaunch={autoConnectLaunch}
+                  onToggleAutoConnectLaunch={handleToggleAutoConnectLaunch}
+                  minimizeToTray={minimizeToTray}
+                  onToggleMinimizeToTray={handleToggleMinimizeToTray}
+                  desktopNotifications={desktopNotifications}
+                  onToggleNotifications={handleToggleNotifications}
+                  protectionPolicy={policy}
+                  wifiPolicy={wifiPolicy}
+                  onNavigateProtection={() => setScreen('protection')}
+                  onNavigateServers={() => setScreen('servers')}
+                  onClearStats={handleResetStats}
+                  onClearLogs={handleClearAllLogs}
+                  onDeleteAllConfigs={handleDeleteAllConfigs}
+                  runtimeMetrics={runtimeMetrics}
+                />
+              )}
+              {screen === 'diagnostics' && (
+                <DiagnosticsScreen
+                  probe={probe}
+                  probing={probing}
+                  onRefresh={() => void refreshProbe()}
+                  onStartService={() => void handleStartService()}
+                  startingService={startingService}
+                  onEmergencyRestore={handleEmergencyRestore}
+                />
+              )}
+              {screen === 'help' && (
+                <HelpScreen
+                  onReopenOnboarding={() => {
+                    localStorage.removeItem('hs_onboarding_done');
+                    setShowOnboarding(true);
+                    setScreen('dashboard');
+                  }}
+                />
+              )}
+              {screen === 'trust' && <TrustScreen probe={probe} />}
+            </Suspense>
           </main>
         </div>
       </div>

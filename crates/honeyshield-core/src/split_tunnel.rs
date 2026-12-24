@@ -172,15 +172,18 @@ pub fn detect_split_conflicts(
 
 type HashMapEntryList = Vec<(String, SplitRouteAction)>;
 
-/// Applies HoneyShield's Game Latency Split Preset: detects installed game launchers/clients
-/// cleanly and configures Bypass Proxy + sample latency rules without fabricating paths.
-pub fn apply_game_split_preset(current: &mut SplitTunnelPolicy) -> Vec<String> {
+/// Applies HoneyShield's Game Latency Split Preset using a caller-supplied list of
+/// installed applications (passing `discover_installed_apps()` in production or a mock
+/// list in unit tests). Configures ExcludeApps + Split Proxy + sample community route.
+pub fn apply_game_split_preset_with_apps(
+    current: &mut SplitTunnelPolicy,
+    installed: &[InstalledAppInfo],
+) -> Vec<String> {
     current.enabled = true;
     current.app_mode = SplitAppMode::ExcludeApps;
     current.proxy_enabled = true;
     let mut added_notes = Vec::new();
 
-    let installed = discover_installed_apps();
     let game_keywords = [
         "steam",
         "epicgames",
@@ -210,27 +213,30 @@ pub fn apply_game_split_preset(current: &mut SplitTunnelPolicy) -> Vec<String> {
         {
             added_notes.push(app.display_name.clone());
             current.app_rules.push(AppSplitRule {
-                exe_path: app.exe_path,
-                display_name: app.display_name,
+                exe_path: app.exe_path.clone(),
+                display_name: app.display_name.clone(),
                 enabled: true,
             });
         }
     }
 
-    let curl_path = r"C:\Windows\System32\curl.exe";
-    if added_notes.is_empty()
-        && Path::new(curl_path).is_file()
-        && existing.insert(curl_path.to_ascii_lowercase())
-    {
-        // Ensures users can also immediately verify Direct split proxy behavior even on clean PCs.
-        current.app_rules.push(AppSplitRule {
-            exe_path: curl_path.into(),
-            display_name: "curl (Diagnostic HTTP Tool)".into(),
-            enabled: true,
-        });
-        added_notes.push(
-            "No game launcher found; enabled Direct Proxy on curl/HTTP diagnostic tool".into(),
-        );
+    if added_notes.is_empty() {
+        if let Some(curl_app) = installed
+            .iter()
+            .find(|a| a.exe_path.to_ascii_lowercase().ends_with("curl.exe"))
+        {
+            if existing.insert(curl_app.exe_path.to_ascii_lowercase()) {
+                current.app_rules.push(AppSplitRule {
+                    exe_path: curl_app.exe_path.clone(),
+                    display_name: "curl (Diagnostic HTTP Tool)".into(),
+                    enabled: true,
+                });
+                added_notes.push(
+                    "No game launcher found; enabled Direct Proxy on curl/HTTP diagnostic tool"
+                        .into(),
+                );
+            }
+        }
     }
 
     let existing_routes: HashSet<String> = current
@@ -249,6 +255,12 @@ pub fn apply_game_split_preset(current: &mut SplitTunnelPolicy) -> Vec<String> {
     }
 
     added_notes
+}
+
+/// Applies HoneyShield's Game Latency Split Preset using live discovered Windows apps.
+pub fn apply_game_split_preset(current: &mut SplitTunnelPolicy) -> Vec<String> {
+    let installed = discover_installed_apps();
+    apply_game_split_preset_with_apps(current, &installed)
 }
 
 #[cfg(windows)]
@@ -481,13 +493,40 @@ mod tests {
 
     #[test]
     fn game_preset_sets_exclude_mode_and_adds_steam_route() {
+        let mock_apps = vec![
+            InstalledAppInfo {
+                display_name: "Steam".into(),
+                exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+                source: "Mock".into(),
+            },
+            InstalledAppInfo {
+                display_name: "Notepad".into(),
+                exe_path: r"C:\Windows\System32\notepad.exe".into(),
+                source: "Mock".into(),
+            },
+        ];
         let mut p = SplitTunnelPolicy::default();
-        let notes = apply_game_split_preset(&mut p);
+        let notes = apply_game_split_preset_with_apps(&mut p, &mock_apps);
         assert!(p.enabled);
         assert_eq!(p.app_mode, SplitAppMode::ExcludeApps);
         assert!(p.proxy_enabled);
-        assert!(!notes.is_empty());
+        assert_eq!(notes, vec!["Steam".to_string()]);
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.app_rules[0].display_name, "Steam");
         assert!(p
+            .route_rules
+            .iter()
+            .any(|r| r.target == "steamcommunity.com" && r.action == SplitRouteAction::Direct));
+
+        // Works deterministically even on a machine with no games and no curl.exe.
+        let mut empty_machine = SplitTunnelPolicy::default();
+        let empty_notes = apply_game_split_preset_with_apps(&mut empty_machine, &[]);
+        assert!(empty_machine.enabled);
+        assert_eq!(empty_machine.app_mode, SplitAppMode::ExcludeApps);
+        assert!(empty_machine.proxy_enabled);
+        assert!(empty_notes.is_empty());
+        assert!(empty_machine.app_rules.is_empty());
+        assert!(empty_machine
             .route_rules
             .iter()
             .any(|r| r.target == "steamcommunity.com" && r.action == SplitRouteAction::Direct));

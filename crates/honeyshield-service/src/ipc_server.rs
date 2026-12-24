@@ -15,9 +15,9 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, RevertToSelf,
-    TokenUser, WinAnonymousSid, WinLocalSystemSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER,
+    CheckTokenMembership, CopySid, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation,
+    RevertToSelf, TokenUser, WinAnonymousSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Pipes::{
     ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
@@ -44,6 +46,128 @@ pub struct ClientIdentity {
     pub pid: u32,
     pub session_id: u32,
     pub authenticated: bool,
+    pub is_admin: bool,
+    pub user_sid: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizationContext {
+    pub active_console_session_id: Option<u32>,
+    pub active_console_user_sid: Option<Vec<u8>>,
+    pub enforce_console_sid: bool,
+}
+
+unsafe fn sid_to_bytes(sid: PSID) -> Option<Vec<u8>> {
+    if sid.is_null() {
+        return None;
+    }
+    let len = GetLengthSid(sid);
+    if len == 0 || len > 256 {
+        return None;
+    }
+    let mut out = vec![0u8; len as usize];
+    if CopySid(len, out.as_mut_ptr() as PSID, sid) == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+unsafe fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, String> {
+    let mut needed: u32 = 0;
+    GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    if needed == 0 {
+        return Err("GetTokenInformation(TokenUser) returned 0 size".into());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if GetTokenInformation(
+        token,
+        TokenUser,
+        buf.as_mut_ptr() as *mut c_void,
+        needed,
+        &mut needed,
+    ) == 0
+    {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) failed: Win32 {}",
+            GetLastError()
+        ));
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    sid_to_bytes(user.User.Sid).ok_or_else(|| "CopySid(TokenUser) failed".to_string())
+}
+
+impl AuthorizationContext {
+    pub fn live() -> Self {
+        let running_as_system = is_running_as_local_system();
+        unsafe {
+            let sess = WTSGetActiveConsoleSessionId();
+            let active_console_session_id = if sess == u32::MAX { None } else { Some(sess) };
+            let active_console_user_sid = active_console_session_id.and_then(|sid_num| {
+                let mut tok: HANDLE = std::ptr::null_mut();
+                if WTSQueryUserToken(sid_num, &mut tok) == 0 || tok.is_null() {
+                    return None;
+                }
+                let sid_bytes = token_user_sid_bytes(tok).ok();
+                CloseHandle(tok);
+                sid_bytes
+            });
+            Self {
+                active_console_session_id,
+                active_console_user_sid,
+                enforce_console_sid: running_as_system,
+            }
+        }
+    }
+}
+
+pub fn is_state_changing_request(req: &IpcRequest) -> bool {
+    !matches!(
+        req,
+        IpcRequest::Ping
+            | IpcRequest::GetStatus
+            | IpcRequest::GetProtectionPolicy
+            | IpcRequest::Diagnostics
+            | IpcRequest::GetLogs
+            | IpcRequest::GetSplitTunnelPolicy
+            | IpcRequest::GetDnsFilterState
+            | IpcRequest::TestDnsFilter { .. }
+    )
+}
+
+pub fn authorize_request(
+    req: &IpcRequest,
+    client: Option<&ClientIdentity>,
+    ctx: &AuthorizationContext,
+) -> Result<(), String> {
+    let Some(c) = client else {
+        return Err("Unauthorized IPC client: identity missing.".into());
+    };
+    if !c.authenticated {
+        return Err("Unauthorized IPC client: session is not authenticated.".into());
+    }
+    if !is_state_changing_request(req) {
+        return Ok(());
+    }
+    if c.is_admin {
+        return Ok(());
+    }
+
+    let is_console_owner = match (ctx.active_console_session_id, &ctx.active_console_user_sid) {
+        (Some(active_sess), Some(console_sid)) => {
+            c.session_id == active_sess && !c.user_sid.is_empty() && c.user_sid == *console_sid
+        }
+        (Some(active_sess), None) if !ctx.enforce_console_sid => c.session_id == active_sess,
+        _ => false,
+    };
+
+    if is_console_owner {
+        Ok(())
+    } else {
+        Err(format!(
+            "Permission denied: state-changing command requires Administrator privileges or the active console session user (client session={}, active console session={:?}).",
+            c.session_id, ctx.active_console_session_id
+        ))
+    }
 }
 
 fn to_wstr(s: &str) -> Vec<u16> {
@@ -149,33 +273,14 @@ unsafe fn verify_pipe_client(pipe: HANDLE) -> Result<ClientIdentity, String> {
         ));
     }
 
-    let token_res = (|| -> Result<bool, String> {
+    let token_res = (|| -> Result<(bool, bool, Vec<u8>), String> {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
             return Err(format!("OpenThreadToken failed: Win32 {}", GetLastError()));
         }
-        let mut needed: u32 = 0;
-        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            CloseHandle(token);
-            return Err("GetTokenInformation(TokenUser) returned 0 size".into());
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr() as *mut c_void,
-            needed,
-            &mut needed,
-        ) == 0
-        {
-            let err = GetLastError();
-            CloseHandle(token);
-            return Err(format!(
-                "GetTokenInformation(TokenUser) failed: Win32 {err}"
-            ));
-        }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+
+        let user_sid_res = token_user_sid_bytes(token);
+
         let mut anon_sid = [0u8; 64];
         let mut anon_len = anon_sid.len() as u32;
         let mut is_anon = 0i32;
@@ -188,13 +293,35 @@ unsafe fn verify_pipe_client(pipe: HANDLE) -> Result<ClientIdentity, String> {
         {
             CheckTokenMembership(token, anon_sid.as_mut_ptr() as *mut c_void, &mut is_anon);
         }
-        let valid_sid = !user.User.Sid.is_null() && is_anon == 0;
+
+        let mut admin_sid = [0u8; 64];
+        let mut admin_len = admin_sid.len() as u32;
+        let mut is_admin_flag = 0i32;
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            admin_sid.as_mut_ptr() as *mut c_void,
+            &mut admin_len,
+        ) != 0
+        {
+            CheckTokenMembership(
+                token,
+                admin_sid.as_mut_ptr() as *mut c_void,
+                &mut is_admin_flag,
+            );
+        }
+
         CloseHandle(token);
-        Ok(valid_sid)
+        let user_sid = user_sid_res?;
+        Ok((
+            is_anon == 0 && !user_sid.is_empty(),
+            is_admin_flag != 0,
+            user_sid,
+        ))
     })();
 
     let _ = RevertToSelf();
-    let authenticated = token_res?;
+    let (authenticated, is_admin, user_sid) = token_res?;
     if !authenticated {
         return Err("Anonymous IPC client rejected".into());
     }
@@ -203,6 +330,8 @@ unsafe fn verify_pipe_client(pipe: HANDLE) -> Result<ClientIdentity, String> {
         pid,
         session_id,
         authenticated,
+        is_admin,
+        user_sid,
     })
 }
 
@@ -211,10 +340,27 @@ pub fn dispatch_request(
     supervisor: &TunnelSupervisor,
     client: Option<&ClientIdentity>,
 ) -> IpcResponse {
+    let auth_ctx = AuthorizationContext::live();
+    dispatch_request_with_auth(req, supervisor, client, &auth_ctx)
+}
+
+pub fn dispatch_request_with_auth(
+    req: IpcRequest,
+    supervisor: &TunnelSupervisor,
+    client: Option<&ClientIdentity>,
+    auth_ctx: &AuthorizationContext,
+) -> IpcResponse {
     if let Err(e) = validate_request(&req) {
         return IpcResponse::Error {
             code: IpcErrorCode::ValidationError,
             message: e.to_string(),
+        };
+    }
+
+    if let Err(msg) = authorize_request(&req, client, auth_ctx) {
+        return IpcResponse::Error {
+            code: IpcErrorCode::UnauthorizedClient,
+            message: msg,
         };
     }
 
@@ -589,16 +735,24 @@ mod tests {
     #[test]
     fn whitelisted_commands_dispatch_to_supervisor() {
         let sup = TunnelSupervisor::start();
+        let console_sid = vec![1, 2, 3, 4];
         let client = ClientIdentity {
             pid: 4242,
             session_id: 1,
             authenticated: true,
+            is_admin: false,
+            user_sid: console_sid.clone(),
+        };
+        let ctx = AuthorizationContext {
+            active_console_session_id: Some(1),
+            active_console_user_sid: Some(console_sid),
+            enforce_console_sid: true,
         };
 
-        let pong = dispatch_request(IpcRequest::Ping, &sup, Some(&client));
+        let pong = dispatch_request_with_auth(IpcRequest::Ping, &sup, Some(&client), &ctx);
         assert!(matches!(pong, IpcResponse::Pong { .. }));
 
-        let bad_connect = dispatch_request(
+        let bad_connect = dispatch_request_with_auth(
             IpcRequest::Connect {
                 profile_id: "../bad".into(),
                 profile_name: "ok".into(),
@@ -606,6 +760,7 @@ mod tests {
             },
             &sup,
             Some(&client),
+            &ctx,
         );
         assert!(matches!(
             bad_connect,
@@ -615,8 +770,141 @@ mod tests {
             }
         ));
 
-        let status = dispatch_request(IpcRequest::GetStatus, &sup, Some(&client));
+        let status = dispatch_request_with_auth(IpcRequest::GetStatus, &sup, Some(&client), &ctx);
         assert!(matches!(status, IpcResponse::Status(_)));
+        let _ = sup.send(SupervisorCmd::Shutdown);
+    }
+
+    #[test]
+    fn state_changing_commands_enforce_admin_or_active_console_owner() {
+        let sup = TunnelSupervisor::start();
+        let owner_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1];
+        let other_sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0, 2];
+        let ctx = AuthorizationContext {
+            active_console_session_id: Some(1),
+            active_console_user_sid: Some(owner_sid.clone()),
+            enforce_console_sid: true,
+        };
+
+        // 1. Standard user in another session -> read-only ok, mutations denied.
+        let other_session_std = ClientIdentity {
+            pid: 5001,
+            session_id: 2,
+            authenticated: true,
+            is_admin: false,
+            user_sid: owner_sid.clone(),
+        };
+        assert!(matches!(
+            dispatch_request_with_auth(IpcRequest::Ping, &sup, Some(&other_session_std), &ctx),
+            IpcResponse::Pong { .. }
+        ));
+        assert!(matches!(
+            dispatch_request_with_auth(IpcRequest::GetStatus, &sup, Some(&other_session_std), &ctx),
+            IpcResponse::Status(_)
+        ));
+        assert!(matches!(
+            dispatch_request_with_auth(
+                IpcRequest::GetProtectionPolicy,
+                &sup,
+                Some(&other_session_std),
+                &ctx
+            ),
+            IpcResponse::ProtectionPolicy(_)
+        ));
+        assert!(matches!(
+            dispatch_request_with_auth(IpcRequest::GetLogs, &sup, Some(&other_session_std), &ctx),
+            IpcResponse::Logs(_)
+        ));
+        for mutating in [
+            IpcRequest::SetKillSwitch {
+                mode: honeyshield_shared::KillSwitchMode::Dynamic,
+            },
+            IpcRequest::EmergencyRestore,
+            IpcRequest::Disconnect,
+            IpcRequest::ClearLogs,
+            IpcRequest::SetProtectionPolicy {
+                policy: Default::default(),
+            },
+            IpcRequest::SetDnsFilterPolicy {
+                policy: Default::default(),
+            },
+        ] {
+            let r = dispatch_request_with_auth(mutating, &sup, Some(&other_session_std), &ctx);
+            assert!(
+                matches!(
+                    r,
+                    IpcResponse::Error {
+                        code: IpcErrorCode::UnauthorizedClient,
+                        ..
+                    }
+                ),
+                "expected UnauthorizedClient for non-active session standard user, got {r:?}"
+            );
+        }
+
+        // 2. Different user SID even in session 1 -> mutation denied.
+        let wrong_user_same_session = ClientIdentity {
+            pid: 5002,
+            session_id: 1,
+            authenticated: true,
+            is_admin: false,
+            user_sid: other_sid,
+        };
+        assert!(matches!(
+            dispatch_request_with_auth(
+                IpcRequest::EmergencyRestore,
+                &sup,
+                Some(&wrong_user_same_session),
+                &ctx
+            ),
+            IpcResponse::Error {
+                code: IpcErrorCode::UnauthorizedClient,
+                ..
+            }
+        ));
+
+        // 3. Owner in active console session 1 (standard non-admin UI) -> allowed!
+        let active_console_owner = ClientIdentity {
+            pid: 5003,
+            session_id: 1,
+            authenticated: true,
+            is_admin: false,
+            user_sid: owner_sid.clone(),
+        };
+        assert!(authorize_request(
+            &IpcRequest::SetKillSwitch {
+                mode: honeyshield_shared::KillSwitchMode::Dynamic
+            },
+            Some(&active_console_owner),
+            &ctx
+        )
+        .is_ok());
+
+        // 4. Elevated Administrator even in session 0/2 -> allowed!
+        let remote_admin = ClientIdentity {
+            pid: 5004,
+            session_id: 0,
+            authenticated: true,
+            is_admin: true,
+            user_sid: owner_sid,
+        };
+        assert!(
+            authorize_request(&IpcRequest::EmergencyRestore, Some(&remote_admin), &ctx).is_ok()
+        );
+
+        // 5. Strict LocalSystem mode with unknown console user SID rejects non-admin client.
+        let unknown_console_ctx = AuthorizationContext {
+            active_console_session_id: Some(1),
+            active_console_user_sid: None,
+            enforce_console_sid: true,
+        };
+        assert!(authorize_request(
+            &IpcRequest::Disconnect,
+            Some(&active_console_owner),
+            &unknown_console_ctx
+        )
+        .is_err());
+
         let _ = sup.send(SupervisorCmd::Shutdown);
     }
 

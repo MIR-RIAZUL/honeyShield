@@ -14,8 +14,8 @@ use honeyshield_shared::{
     DnsFilterSnapshot, DnsFilterTestResult,
 };
 
-pub const DNS_FILTER_LISTEN_ADDR: &str = "127.0.0.53:53";
 pub const DNS_FILTER_LISTEN_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
+pub const DNS_FILTER_LISTEN_PORT: u16 = 53;
 
 #[derive(Debug, Clone, Default)]
 pub struct DnsUpstreamContext {
@@ -32,6 +32,7 @@ struct FilterState {
     recent_blocked: VecDeque<BlockedDnsEvent>,
     fail_open_active: bool,
     fail_open_reason: Option<String>,
+    bind_error: Option<String>,
     consecutive_upstream_errors: u32,
     upstream: DnsUpstreamContext,
 }
@@ -39,15 +40,35 @@ struct FilterState {
 pub type FailOpenCallback = Arc<RwLock<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 pub struct DnsFilterServer {
+    listen_target: SocketAddrV4,
+    active_udp_addr: Option<SocketAddrV4>,
+    active_tcp_addr: Option<SocketAddrV4>,
     state: Arc<RwLock<FilterState>>,
     stop_flag: Option<Arc<AtomicBool>>,
+    udp_thread: Option<thread::JoinHandle<()>>,
+    tcp_thread: Option<thread::JoinHandle<()>>,
     fail_open_notifier: FailOpenCallback,
 }
 
 impl DnsFilterServer {
     pub fn new(policy: DnsFilterPolicy, chunks: Vec<DnsBlocklistChunkEntry>) -> Self {
+        Self::with_bind_addr(
+            SocketAddrV4::new(DNS_FILTER_LISTEN_IP, DNS_FILTER_LISTEN_PORT),
+            policy,
+            chunks,
+        )
+    }
+
+    pub fn with_bind_addr(
+        listen_target: SocketAddrV4,
+        policy: DnsFilterPolicy,
+        chunks: Vec<DnsBlocklistChunkEntry>,
+    ) -> Self {
         let matcher = DnsFilterMatcher::build(&policy, &chunks);
         Self {
+            listen_target,
+            active_udp_addr: None,
+            active_tcp_addr: None,
             state: Arc::new(RwLock::new(FilterState {
                 policy,
                 chunks,
@@ -56,10 +77,13 @@ impl DnsFilterServer {
                 recent_blocked: VecDeque::with_capacity(100),
                 fail_open_active: false,
                 fail_open_reason: None,
+                bind_error: None,
                 consecutive_upstream_errors: 0,
                 upstream: DnsUpstreamContext::default(),
             })),
             stop_flag: None,
+            udp_thread: None,
+            tcp_thread: None,
             fail_open_notifier: Arc::new(RwLock::new(None)),
         }
     }
@@ -85,9 +109,10 @@ impl DnsFilterServer {
         if let Ok(mut g) = self.state.write() {
             g.matcher = DnsFilterMatcher::build(&policy, &g.chunks);
             g.policy = policy;
-            if !enabled {
+            if !enabled || g.bind_error.is_some() {
                 g.fail_open_active = false;
                 g.fail_open_reason = None;
+                g.bind_error = None;
                 g.consecutive_upstream_errors = 0;
             }
         }
@@ -139,6 +164,7 @@ impl DnsFilterServer {
         if let Ok(mut g) = self.state.write() {
             g.fail_open_active = false;
             g.fail_open_reason = None;
+            g.bind_error = None;
             g.consecutive_upstream_errors = 0;
         }
         self.reconcile_listener();
@@ -148,16 +174,16 @@ impl DnsFilterServer {
     pub fn is_actively_filtering(&self) -> bool {
         self.state
             .read()
-            .map(|g| g.policy.enabled && !g.fail_open_active)
+            .map(|g| g.policy.enabled && !g.fail_open_active && g.bind_error.is_none())
             .unwrap_or(false)
             && self.stop_flag.is_some()
     }
 
     pub fn snapshot(&self) -> DnsFilterSnapshot {
         let listening = self
-            .stop_flag
-            .as_ref()
-            .map(|_| DNS_FILTER_LISTEN_ADDR.to_string());
+            .active_udp_addr
+            .filter(|_| self.stop_flag.is_some())
+            .map(|a| a.to_string());
         self.state
             .read()
             .map(|g| DnsFilterSnapshot {
@@ -165,6 +191,7 @@ impl DnsFilterServer {
                 stats: g.stats.clone(),
                 fail_open_active: g.fail_open_active,
                 fail_open_reason: g.fail_open_reason.clone(),
+                bind_error: g.bind_error.clone(),
                 listener_addr: listening,
                 loaded_rule_count: g.matcher.total_rules_loaded(),
                 recent_blocked: g.recent_blocked.iter().cloned().collect(),
@@ -241,52 +268,85 @@ impl DnsFilterServer {
             return;
         }
 
-        let udp = match UdpSocket::bind(DNS_FILTER_LISTEN_ADDR) {
+        let target = self.listen_target;
+        let udp = match UdpSocket::bind(target) {
             Ok(s) => s,
             Err(e) => {
+                let err_msg = format!(
+                    "DNS filter could not bind {target}: {e}. Filtering is NOT active; DNS fell back to direct tunnel resolver."
+                );
                 if let Ok(mut g) = self.state.write() {
+                    g.bind_error = Some(err_msg.clone());
                     g.fail_open_active = true;
-                    g.fail_open_reason = Some(format!(
-                        "Could not bind local DNS filter ({DNS_FILTER_LISTEN_ADDR}): {e}. Automatically failing open to direct tunnel DNS."
-                    ));
+                    g.fail_open_reason = Some(err_msg);
                 }
                 return;
             }
         };
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
+        let bound_v4 = match udp.local_addr() {
+            Ok(SocketAddr::V4(v4)) => v4,
+            _ => target,
+        };
+        let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
 
-        let tcp = TcpListener::bind(DNS_FILTER_LISTEN_ADDR).ok();
+        let tcp = TcpListener::bind(bound_v4).ok();
+        let tcp_bound_v4 = tcp
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .and_then(|sa| match sa {
+                SocketAddr::V4(v4) => Some(v4),
+                SocketAddr::V6(_) => None,
+            });
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(Arc::clone(&stop));
+        self.active_udp_addr = Some(bound_v4);
+        self.active_tcp_addr = tcp_bound_v4;
+
+        if let Ok(mut g) = self.state.write() {
+            g.bind_error = None;
+        }
 
         let st_udp = Arc::clone(&self.state);
         let stop_udp = Arc::clone(&stop);
         let fo_udp = Arc::clone(&self.fail_open_notifier);
-        thread::spawn(move || {
+        self.udp_thread = Some(thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while !stop_udp.load(Ordering::SeqCst) {
-                if let Ok((len, peer)) = udp.recv_from(&mut buf) {
-                    let pkt = buf[..len].to_vec();
-                    let udp_clone = match udp.try_clone() {
-                        Ok(u) => u,
-                        Err(_) => continue,
-                    };
-                    let st_req = Arc::clone(&st_udp);
-                    let fo_req = Arc::clone(&fo_udp);
-                    thread::spawn(move || {
-                        if let Some(reply) = process_dns_query(&pkt, &st_req, &fo_req) {
-                            let _ = udp_clone.send_to(&reply, peer);
+                match udp.recv_from(&mut buf) {
+                    Ok((len, peer)) => {
+                        if stop_udp.load(Ordering::SeqCst) {
+                            break;
                         }
-                    });
+                        if len < 12 {
+                            continue;
+                        }
+                        let pkt = buf[..len].to_vec();
+                        let udp_clone = match udp.try_clone() {
+                            Ok(u) => u,
+                            Err(_) => continue,
+                        };
+                        let st_req = Arc::clone(&st_udp);
+                        let fo_req = Arc::clone(&fo_udp);
+                        thread::spawn(move || {
+                            if let Some(reply) = process_dns_query(&pkt, &st_req, &fo_req) {
+                                let _ = udp_clone.send_to(&reply, peer);
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        if stop_udp.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
                 }
             }
-        });
+        }));
 
         if let Some(tcp_listener) = tcp {
             let st_tcp = Arc::clone(&self.state);
             let stop_tcp = Arc::clone(&stop);
             let fo_tcp = Arc::clone(&self.fail_open_notifier);
-            thread::spawn(move || {
+            self.tcp_thread = Some(thread::spawn(move || {
                 for stream in tcp_listener.incoming() {
                     if stop_tcp.load(Ordering::SeqCst) {
                         break;
@@ -302,17 +362,35 @@ impl DnsFilterServer {
                         });
                     }
                 }
-            });
+            }));
         }
     }
 
     pub fn stop_listener(&mut self) {
         if let Some(stop) = self.stop_flag.take() {
             stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect_timeout(
-                &SocketAddr::V4(SocketAddrV4::new(DNS_FILTER_LISTEN_IP, 53)),
-                Duration::from_millis(60),
-            );
+            if let Some(udp_addr) = self.active_udp_addr.take() {
+                if let Ok(wake_sock) =
+                    UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+                {
+                    let _ = wake_sock.send_to(&[0u8], SocketAddr::V4(udp_addr));
+                }
+            }
+            if let Some(tcp_addr) = self.active_tcp_addr.take() {
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::V4(tcp_addr),
+                    Duration::from_millis(120),
+                );
+            }
+            if let Some(h) = self.udp_thread.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = self.tcp_thread.take() {
+                let _ = h.join();
+            }
+        } else {
+            self.active_udp_addr = None;
+            self.active_tcp_addr = None;
         }
     }
 }
@@ -490,4 +568,103 @@ fn build_servfail_reply(query: &[u8]) -> Option<Vec<u8>> {
     out[3] = 0x82; // RCODE=2 (SERVFAIL)
     out[6..12].fill(0);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use honeyshield_core::build_dns_query_packet;
+
+    fn reserve_loopback_port() -> u16 {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn rapid_disable_enable_cycles_always_rebind_and_filter() {
+        let port = reserve_loopback_port();
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let mut srv = DnsFilterServer::with_bind_addr(
+            addr,
+            DnsFilterPolicy {
+                enabled: false,
+                ..Default::default()
+            },
+            vec![DnsBlocklistChunkEntry {
+                domain: "doubleclick.net".into(),
+                category: DnsFilterCategory::Ad,
+            }],
+        );
+
+        let started = std::time::Instant::now();
+        for cycle in 0..12 {
+            let snap_on = srv.update_policy(DnsFilterPolicy {
+                enabled: true,
+                ..Default::default()
+            });
+            assert!(
+                srv.is_actively_filtering(),
+                "cycle {cycle}: expected active listener after enable: {snap_on:?}"
+            );
+            assert!(
+                snap_on.bind_error.is_none() && !snap_on.fail_open_active,
+                "cycle {cycle}: unexpected bind/fail-open error: {snap_on:?}"
+            );
+
+            // Send real UDP query for blocked tracker domain -> must get immediate NXDOMAIN (RCODE 3)
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(1)));
+            let q = build_dns_query_packet(0x4100 + cycle as u16, "doubleclick.net", 1).unwrap();
+            client.send_to(&q, SocketAddr::V4(addr)).unwrap();
+            let mut buf = [0u8; 512];
+            let (n, _) = client.recv_from(&mut buf).expect("filtered reply");
+            assert!(n >= 12);
+            assert_eq!(buf[3] & 0x0f, 3, "expected NXDOMAIN (RCODE 3)");
+
+            let snap_off = srv.update_policy(DnsFilterPolicy {
+                enabled: false,
+                ..Default::default()
+            });
+            assert!(!srv.is_actively_filtering());
+            assert!(snap_off.listener_addr.is_none());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "12 rapid stop/start cycles should wake promptly without 500ms spin per cycle"
+        );
+    }
+
+    #[test]
+    fn bind_failure_surfaces_explicit_bind_error_and_recovers_when_freed() {
+        let blocker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = match blocker.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+
+        let mut srv = DnsFilterServer::with_bind_addr(
+            addr,
+            DnsFilterPolicy {
+                enabled: false,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        let snap_fail = srv.update_policy(DnsFilterPolicy {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(snap_fail.fail_open_active);
+        assert!(snap_fail.bind_error.is_some());
+        assert!(snap_fail.fail_open_reason.is_some());
+        assert!(snap_fail.listener_addr.is_none());
+        assert!(!srv.is_actively_filtering());
+
+        // Drop blocker socket and retry -> bind_error clears and filter becomes active.
+        drop(blocker);
+        let snap_ok = srv.reset_fail_open();
+        assert!(snap_ok.bind_error.is_none());
+        assert!(!snap_ok.fail_open_active);
+        assert!(srv.is_actively_filtering());
+    }
 }

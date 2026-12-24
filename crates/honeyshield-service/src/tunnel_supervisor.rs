@@ -555,11 +555,14 @@ fn sync_protection_fields(
         0
     };
 
-    g.dns_filter_active = dns_snap.policy.enabled && !dns_snap.fail_open_active;
+    g.dns_filter_active =
+        dns_snap.policy.enabled && !dns_snap.fail_open_active && dns_snap.bind_error.is_none();
     g.dns_filter_paused = dns_snap.policy.enabled && dns_snap.policy.paused;
     g.dns_filter_fail_open = dns_snap.fail_open_active;
     g.dns_blocked_total = dns_snap.stats.total_blocked;
-    g.dns_filter_status_note = if dns_snap.fail_open_active {
+    g.dns_filter_status_note = if let Some(ref berr) = dns_snap.bind_error {
+        Some(berr.clone())
+    } else if dns_snap.fail_open_active {
         dns_snap.fail_open_reason.clone()
     } else if dns_snap.policy.enabled && dns_snap.policy.paused {
         Some("DNS filtering paused by user (passing queries upstream).".into())
@@ -1533,6 +1536,9 @@ fn supervisor_loop(
                 let res = (|| -> Result<DnsFilterSnapshot, String> {
                     save_dns_filter_policy_to_path(&default_dns_filter_policy_path(), &new_dns)?;
                     let snap = dns_srv.update_policy(new_dns);
+                    if let Some(ref berr) = snap.bind_error {
+                        push_service_log("ERROR", berr.clone());
+                    }
                     if let Some(ref mut tun) = active {
                         apply_tunnel_dns_mode(tun, &current_policy, &mut dns_srv);
                     }

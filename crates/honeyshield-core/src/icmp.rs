@@ -1,5 +1,6 @@
 use honeyshield_shared::PingProbeResult;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

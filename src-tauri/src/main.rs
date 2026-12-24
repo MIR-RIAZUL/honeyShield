@@ -11,15 +11,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use diagnostics::{run_full_leak_diagnostics, run_hidden_curl, LeakDiagnosticsReport};
 use honeyshield_core::config::{GeneratedKeypair, ManualConfigInput};
 use honeyshield_core::{
-    apply_game_split_preset, apply_tunnel_overrides, build_config_text, detect_split_conflicts,
-    discover_installed_apps, export_usage_csv, generate_keypair_base64, load_blocklist_source,
-    parse_config_summary, preset_bundle, probe_icmp_host, probe_path_mtu, probe_wifi_state,
-    rank_smart_connect, read_process_working_set_kb, BuiltInBlocklistFeed, ConfigSummary,
-    ConfigValidationError, DnsFilterDecision, DnsFilterMatcher, DnsFilterStore, InstalledAppInfo,
-    MtuProbeResult, ProfileIntegrityReport, ProfileMetadata, ProfileMetadataPatch, ProfileStore,
-    SecurityPresetId, SecurityProfileBundle, SmartConnectCandidate, SmartConnectScore,
-    SplitConflictWarning, SplitTunnelStore, StabilityEventKind, UsageStatsSnapshot,
-    UsageStatsStore, WifiNetworkSnapshot, WifiPolicy, WifiPolicyStore, BUILT_IN_FEEDS,
+    apply_game_split_preset_with_apps, apply_tunnel_overrides, build_config_text,
+    detect_split_conflicts, discover_installed_apps, export_usage_csv, generate_keypair_base64,
+    load_blocklist_source, parse_config_summary, preset_bundle, probe_icmp_host, probe_path_mtu,
+    probe_wifi_state, rank_smart_connect, read_process_working_set_kb, BuiltInBlocklistFeed,
+    ConfigSummary, ConfigValidationError, DnsFilterDecision, DnsFilterMatcher, DnsFilterStore,
+    InstalledAppInfo, MtuProbeResult, ProfileIntegrityReport, ProfileMetadata,
+    ProfileMetadataPatch, ProfileStore, SecurityPresetId, SecurityProfileBundle,
+    SmartConnectCandidate, SmartConnectScore, SplitConflictWarning, SplitTunnelStore,
+    StabilityEventKind, UsageStatsSnapshot, UsageStatsStore, WifiNetworkSnapshot, WifiPolicy,
+    WifiPolicyStore, BUILT_IN_FEEDS,
 };
 use honeyshield_shared::{
     ConnectionState, CustomBlocklistSource, DiagnosticsSnapshot, DnsBlocklistChunkEntry,
@@ -839,7 +840,8 @@ async fn apply_game_split_preset_cmd() -> Result<GamePresetOutcome, String> {
             Ok(IpcResponse::SplitTunnelPolicy(p)) => p,
             _ => store.load(),
         };
-        let added_notes = apply_game_split_preset(&mut pol);
+        let installed = discover_installed_apps();
+        let added_notes = apply_game_split_preset_with_apps(&mut pol, &installed);
         store.save(&pol)?;
         if let Ok(IpcResponse::SplitTunnelPolicy(saved)) =
             pipe_client::send_ipc_request(&IpcRequest::SetSplitTunnelPolicy {

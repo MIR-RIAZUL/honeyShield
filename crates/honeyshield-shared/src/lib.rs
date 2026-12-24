@@ -280,6 +280,8 @@ pub struct DnsFilterSnapshot {
     pub stats: DnsCategoryCounts,
     pub fail_open_active: bool,
     pub fail_open_reason: Option<String>,
+    #[serde(default)]
+    pub bind_error: Option<String>,
     pub listener_addr: Option<String>,
     pub loaded_rule_count: u64,
     pub recent_blocked: Vec<BlockedDnsEvent>,

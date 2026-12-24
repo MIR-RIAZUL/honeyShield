@@ -307,7 +307,7 @@ export function DiagnosticsScreen({
             <dt>{t.diagnostics.archLabel}</dt>
             <dd className="mono">{probe?.arch ?? 'x86_64'}</dd>
             <dt>{t.diagnostics.appVersionLabel}</dt>
-            <dd className="mono">{probe?.appVersion ?? '1.0.0'}</dd>
+            <dd className="mono">{probe?.appVersion ?? '1.0.1'}</dd>
           </dl>
         </article>
 
